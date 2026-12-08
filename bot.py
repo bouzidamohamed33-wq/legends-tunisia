@@ -304,6 +304,8 @@ room_nsfw_enabled: dict[int, bool] = {}
 owner_transfer_tasks = {}
 OWNER_ABSENCE_SECONDS = 60
 locked_rooms = set()
+# channel_id -> member ids the owner trusted: they can join the room even when it is locked.
+room_trusted: dict[int, set[int]] = {}
 _join_create_in_progress: set[int] = set()
 
 DATA_DIR = Path("data")
@@ -1270,6 +1272,7 @@ async def _transfer_room_ownership(
     former_owner_id = former_owner_id or owners.get(channel.id)
     _cancel_owner_transfer(channel.id)
     owners[channel.id] = new_owner.id
+    room_trusted.get(channel.id, set()).discard(new_owner.id)
     if former_owner_id:
         await _apply_owner_permissions(
             channel,
@@ -2156,6 +2159,88 @@ class KickView(discord.ui.View):
         self.add_item(KickSelect(channel, owner_id))
 
 
+# Trusted = only allowed to join the voice room (Discord needs view_channel to connect).
+# Speaking / chatting stays whatever the member's roles allow.
+TRUSTED_OVERWRITE = dict(view_channel=True, connect=True)
+
+
+class TrustedSelect(discord.ui.UserSelect):
+    """Owner picks server members: not trusted yet → trusted, already trusted → removed."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        super().__init__(
+            placeholder="Choose members to trust / untrust...",
+            min_values=1,
+            max_values=10,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        channel = interaction.guild.get_channel(self.channel.id)
+        if not channel:
+            return await interaction.response.send_message("Room no longer exists.", ephemeral=True)
+        if interaction.user.id != owners.get(channel.id):
+            return await interaction.response.send_message(
+                "Only the room owner can manage trusted members.", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        trusted = room_trusted.setdefault(channel.id, set())
+        added, removed, skipped, failed = [], [], [], []
+        for picked in self.values:
+            member = picked if isinstance(picked, discord.Member) else interaction.guild.get_member(picked.id)
+            if member is None or member.bot or member.id == interaction.user.id:
+                skipped.append(getattr(picked, "display_name", str(picked)))
+                continue
+            # Also count a personal "can connect" overwrite as trusted, so a bot restart
+            # (which empties room_trusted) still lets the owner remove people.
+            current = channel.overwrites_for(member)
+            is_trusted = member.id in trusted or (
+                current.connect is True and not current.manage_channels
+            )
+            try:
+                if is_trusted:
+                    await channel.set_permissions(
+                        member, overwrite=None, reason=f"Untrusted by room owner {interaction.user}"
+                    )
+                    trusted.discard(member.id)
+                    removed.append(member.mention)
+                else:
+                    await channel.set_permissions(
+                        member,
+                        reason=f"Trusted by room owner {interaction.user}",
+                        **TRUSTED_OVERWRITE,
+                    )
+                    trusted.add(member.id)
+                    added.append(member.mention)
+            except discord.HTTPException as exc:
+                failed.append(f"{member.mention} ({exc.text or exc.status})")
+
+        lines = []
+        if added:
+            lines.append("✅ Trusted (can join even when locked): " + ", ".join(added))
+        if removed:
+            lines.append("❌ No longer trusted: " + ", ".join(removed))
+        if skipped:
+            lines.append("⚠️ Skipped (yourself, bots or not in the server): " + ", ".join(skipped))
+        if failed:
+            lines.append("⚠️ Could not update (check **Manage Channels**): " + ", ".join(failed))
+        await interaction.followup.send("\n".join(lines) or "Nothing changed.", ephemeral=True)
+
+
+class TrustedView(discord.ui.View):
+    def __init__(self, channel):
+        super().__init__(timeout=120)
+        self.add_item(TrustedSelect(channel))
+
+
+def _trusted_list_text(channel) -> str:
+    ids = room_trusted.get(channel.id) or set()
+    if not ids:
+        return "Nobody is trusted yet."
+    return "Trusted now: " + ", ".join(f"<@{mid}>" for mid in sorted(ids))
+
+
 class RenameModal(discord.ui.Modal, title="Change Room Name"):
     channel_name = discord.ui.TextInput(label="New Room Name", placeholder="Enter channel name...", max_length=30, required=True)
 
@@ -2242,6 +2327,16 @@ class ControlPanelView(discord.ui.View):
         transfer_btn.callback = self.transfer_button
         self.add_item(transfer_btn)
 
+        trusted_btn = discord.ui.Button(
+            label="Trusted",
+            style=discord.ButtonStyle.secondary,
+            emoji="👥",
+            custom_id=f"legends:trusted:{channel_id}",
+            row=1,
+        )
+        trusted_btn.callback = self.trusted_button
+        self.add_item(trusted_btn)
+
         level_btn = discord.ui.Button(
             label="Check Level",
             style=discord.ButtonStyle.secondary,
@@ -2278,7 +2373,8 @@ class ControlPanelView(discord.ui.View):
         except discord.HTTPException as exc:
             return await interaction.followup.send(f"Could not lock the room. ({exc.text})", ephemeral=True)
         await interaction.followup.send(
-            "Room locked — **@everyone** cannot join. Only **Staff** and the room owner can connect."
+            "Room locked — **@everyone** cannot join. Only **Staff**, the room owner "
+            "and **Trusted** members can connect."
             + ("" if status_ok else ROOM_STATUS_HINT),
             ephemeral=True,
         )
@@ -2338,6 +2434,22 @@ class ControlPanelView(discord.ui.View):
         await interaction.response.send_message(
             "Choose who gets ownership:",
             view=TransferOwnerView(channel, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def trusted_button(self, interaction: discord.Interaction):
+        channel = self._get_channel(interaction)
+        if not channel:
+            return await interaction.response.send_message("Room no longer exists.", ephemeral=True)
+        if interaction.user.id != owners.get(self.channel_id):
+            return await interaction.response.send_message(
+                "Only the room owner can use these controls.", ephemeral=True
+            )
+        await interaction.response.send_message(
+            "Pick members to **trust** — they can join your room even when it is locked.\n"
+            "Pick someone already trusted to **remove** them.\n"
+            + _trusted_list_text(channel),
+            view=TrustedView(channel),
             ephemeral=True,
         )
 
@@ -2666,6 +2778,7 @@ def _clear_temp_room_tracking(channel_id: int):
     room_kinds.pop(channel_id, None)
     room_nsfw_enabled.pop(channel_id, None)
     locked_rooms.discard(channel_id)
+    room_trusted.pop(channel_id, None)
     if room_emojis.pop(channel_id, None) is not None:
         _save_voice_emoji_state()
     sync_task = _room_name_sync_tasks.pop(channel_id, None)
