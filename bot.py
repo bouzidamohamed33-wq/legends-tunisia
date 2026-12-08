@@ -1224,7 +1224,17 @@ def _cancel_owner_transfer(channel_id: int):
         task.cancel()
 
 
-async def _apply_owner_permissions(channel, old_owner_id: int, new_owner: discord.Member):
+async def _apply_owner_permissions(
+    channel,
+    old_owner_id: int,
+    new_owner: discord.Member,
+    *,
+    revoke_old_owner: bool = False,
+):
+    """Give the new owner owner rights.
+
+    revoke_old_owner=True removes the old owner's personal overwrite entirely (used when
+    they left and did not come back in time), so they only keep what their roles allow."""
     guild = channel.guild
     member_overwrite = discord.PermissionOverwrite(
         view_channel=True,
@@ -1241,7 +1251,12 @@ async def _apply_owner_permissions(channel, old_owner_id: int, new_owner: discor
     )
     old_member = guild.get_member(old_owner_id)
     if old_member:
-        await channel.set_permissions(old_member, overwrite=member_overwrite)
+        if revoke_old_owner:
+            await channel.set_permissions(
+                old_member, overwrite=None, reason="Room owner left for too long — access removed"
+            )
+        else:
+            await channel.set_permissions(old_member, overwrite=member_overwrite)
     await channel.set_permissions(new_owner, overwrite=owner_overwrite)
 
 
@@ -1256,7 +1271,12 @@ async def _transfer_room_ownership(
     _cancel_owner_transfer(channel.id)
     owners[channel.id] = new_owner.id
     if former_owner_id:
-        await _apply_owner_permissions(channel, former_owner_id, new_owner)
+        await _apply_owner_permissions(
+            channel,
+            former_owner_id,
+            new_owner,
+            revoke_old_owner=(transfer_reason != "manual"),
+        )
     kind = room_kinds.get(channel.id, "lounge")
     await _send_room_control_panel(channel, new_owner, kind=kind)
     if transfer_reason == "manual":
@@ -1264,7 +1284,8 @@ async def _transfer_room_ownership(
     else:
         notice = (
             f"👑 {new_owner.mention} is now the room owner "
-            f"(previous owner did not return within {OWNER_ABSENCE_SECONDS}s)."
+            f"(previous owner did not return within {OWNER_ABSENCE_SECONDS}s "
+            "and lost their access to this room)."
         )
     try:
         await channel.send(notice)
