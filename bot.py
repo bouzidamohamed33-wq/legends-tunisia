@@ -145,7 +145,7 @@ VOICE_LEVEL_SKIP_CHANNEL_IDS = frozenset({
 })
 BOT_CHAT_CHANNEL_ID = int(os.getenv("BOT_CHAT_CHANNEL_ID", "1518023858765168771"))
 BOT_CHAT_MESSAGE = os.getenv("BOT_CHAT_MESSAGE", "")
-BOT_BUILD_ID = "2026-07-08-rate-limit-safe"
+BOT_BUILD_ID = "2026-12-13-rate-limit-safe-2"
 
 LEVEL_LOG_CHANNEL_ID = 1517921554510385242
 LEVEL_MINUTES_BASE = 5           # levels 1..LEVEL_EASY_CAP: level N costs 5*N min
@@ -1380,28 +1380,75 @@ async def _send_room_control_panel(channel, owner, embed=None, *, kind="lounge")
 
 
 
-async def _notify_roles_members(guild, role_ids, embed):
-    notified = set()
-    for role_id in role_ids:
-        role = guild.get_role(role_id)
-        if not role:
-            continue
-        for role_member in role.members:
-            if role_member.bot or role_member.id in notified:
+# Staff who have DMs closed: every DM to them is a 403, and Discord / Cloudflare count
+# repeated 401/403/429 answers as "invalid requests" — too many of those gets the whole
+# bot (its IP) banned with "Too Many Requests". Remember them and stop trying for a while.
+STAFF_DM_CLOSED_RETRY_SECONDS = 6 * 3600
+_staff_dm_closed_until: dict[int, float] = {}
+# Same alert (same user, same kind) within this window is sent only once: someone hopping
+# in and out of Support / Verification must not fire a DM to every staff member each time.
+STAFF_ALERT_COOLDOWN_SECONDS = max(0.0, float(os.getenv("STAFF_ALERT_COOLDOWN_SECONDS", "300")))
+STAFF_ALERT_DM_GAP_SECONDS = max(0.35, float(os.getenv("STAFF_ALERT_DM_GAP_SECONDS", "1.0")))
+_staff_alert_last_sent: dict[str, float] = {}
+_staff_alert_lock = asyncio.Lock()
+
+
+async def _notify_roles_members(guild, role_ids, embed, *, dedupe_key: str | None = None):
+    now = time.monotonic()
+    if dedupe_key is not None:
+        last = _staff_alert_last_sent.get(dedupe_key)
+        if last is not None and now - last < STAFF_ALERT_COOLDOWN_SECONDS:
+            return
+        _staff_alert_last_sent[dedupe_key] = now
+        if len(_staff_alert_last_sent) > 2000:
+            cutoff = now - STAFF_ALERT_COOLDOWN_SECONDS
+            for key in [k for k, t in _staff_alert_last_sent.items() if t < cutoff]:
+                _staff_alert_last_sent.pop(key, None)
+
+    # One alert fan-out at a time, so two alerts never DM the staff list in parallel.
+    async with _staff_alert_lock:
+        notified = set()
+        for role_id in role_ids:
+            role = guild.get_role(role_id)
+            if not role:
                 continue
-            notified.add(role_member.id)
-            try:
-                await _api_call_with_retry(
-                    lambda rm=role_member: rm.send(embed=embed),
-                    label=f"Staff alert DM to {role_member.id}",
-                )
-            except discord.Forbidden:
-                pass
-            except discord.HTTPException as exc:
-                print(f"Staff alert DM to {role_member.id} failed: {exc}")
-            # Small gap between DMs so a big staff list doesn't burst past
-            # Discord's global rate limit in one shot.
-            await asyncio.sleep(0.35)
+            for role_member in role.members:
+                if role_member.bot or role_member.id in notified:
+                    continue
+                notified.add(role_member.id)
+                if _staff_dm_closed_until.get(role_member.id, 0) > time.monotonic():
+                    continue
+                try:
+                    await _api_call_with_retry(
+                        lambda rm=role_member: rm.send(embed=embed),
+                        label=f"Staff alert DM to {role_member.id}",
+                        attempts=2,
+                    )
+                except discord.Forbidden:
+                    _staff_dm_closed_until[role_member.id] = (
+                        time.monotonic() + STAFF_DM_CLOSED_RETRY_SECONDS
+                    )
+                except discord.HTTPException as exc:
+                    print(f"Staff alert DM to {role_member.id} failed: {exc}")
+                    if exc.status == 429:
+                        # Still limited after the retry: stop this fan-out instead of
+                        # hammering Discord with more DMs that will also be refused.
+                        return
+                # Gap between DMs so a big staff list doesn't burst past
+                # Discord's global rate limit in one shot.
+                await asyncio.sleep(STAFF_ALERT_DM_GAP_SECONDS)
+
+
+def _notify_staff_in_background(guild, embed, *, dedupe_key: str | None = None) -> None:
+    """Fire the staff DM alert without blocking the event that triggered it."""
+
+    async def _run():
+        try:
+            await _notify_roles_members(guild, STAFF_ROLE_IDS, embed, dedupe_key=dedupe_key)
+        except Exception as exc:
+            print(f"Staff alert failed: {exc}")
+
+    asyncio.create_task(_run())
 
 
 def _member_has_any_role(member, role_ids):
@@ -1857,7 +1904,7 @@ async def _create_text_ticket(interaction: discord.Interaction, category_key: st
         ),
         color=discord.Color.orange(),
     )
-    await _notify_roles_members(guild, STAFF_ROLE_IDS, alert)
+    _notify_staff_in_background(guild, alert)
 
     await interaction.followup.send(
         f"✅ T7al ticket jdid hna: {ticket_channel.mention}",
@@ -3500,14 +3547,24 @@ def _has_voice_mute_role(member: discord.Member) -> bool:
     return bool(voice_mute_role and voice_mute_role in member.roles)
 
 
+_voice_mute_forbidden_until: dict[int, float] = {}
+
+
 async def _enforce_voice_mute_state(member: discord.Member, *, reason: str = "Voice mute active") -> None:
     if member.bot or not _has_voice_mute_role(member):
         return
     if not member.voice or not member.voice.channel or member.voice.mute:
         return
+    # After a 403 (missing Mute Members / hierarchy) don't retry on every voice event:
+    # repeated 403s count toward Discord's invalid-request ban ("Too Many Requests").
+    if _voice_mute_forbidden_until.get(member.id, 0) > time.monotonic():
+        return
     try:
         await member.edit(mute=True, reason=reason)
-    except (discord.Forbidden, discord.HTTPException) as exc:
+    except discord.Forbidden as exc:
+        _voice_mute_forbidden_until[member.id] = time.monotonic() + 600
+        print(f"Voice mute enforce forbidden for {member.id}: {exc}")
+    except discord.HTTPException as exc:
         print(f"Voice mute enforce failed for {member.id}: {exc}")
 
 
@@ -6078,7 +6135,9 @@ async def on_voice_state_update(member, before, after):
                     ),
                     color=discord.Color.orange(),
                 )
-                await _notify_roles_members(guild, STAFF_ROLE_IDS, embed_alert)
+                _notify_staff_in_background(
+                    guild, embed_alert, dedupe_key=f"support:{member.id}"
+                )
 
     if after.channel and after.channel.id in verification_hubs:
         if before.channel is None or before.channel.id != after.channel.id:
@@ -6089,7 +6148,9 @@ async def on_voice_state_update(member, before, after):
                     description=f"**User:** {member.mention}\n**Room:** {after.channel.name}",
                     color=discord.Color.red(),
                 )
-                await _notify_roles_members(guild, STAFF_ROLE_IDS, embed_alert)
+                _notify_staff_in_background(
+                    guild, embed_alert, dedupe_key=f"unverified:{member.id}"
+                )
 
     if (
         after.channel
@@ -6186,11 +6247,19 @@ def _handle_login_rate_limit(exc: discord.HTTPException) -> None:
     # 429 by a lot. Retrying after the usual short wait just re-trips it and burns
     # through max_attempts in minutes instead of actually waiting it out. Detect it and
     # back off much harder, growing with each attempt.
-    is_global = "global rate limit" in str(getattr(exc, "text", "") or "").lower()
+    text = str(getattr(exc, "text", "") or "").lower()
+    is_global = "global rate limit" in text
+    # discord.py waits out normal JSON 429s by itself; a 429 that reaches here with no
+    # retry_after is almost always a Cloudflare IP ban (error 1015, HTML body). That ban
+    # lasts up to ~1 hour and every login attempt during it can extend it, so retrying
+    # after 90 s (the old behaviour) kept the bot banned forever. Wait long instead.
+    is_cloudflare = (not retry_after) or "cloudflare" in text or "1015" in text
     if is_global:
         wait = min(300 * (2 ** (attempt - 1)), 1800)
+    elif is_cloudflare:
+        wait = min(900 * (2 ** (attempt - 1)), 3600)
     else:
-        wait = min(max(retry_after, 60), 600) if retry_after else 90
+        wait = min(max(retry_after, 60), 600)
 
     if attempt >= max_attempts:
         raise SystemExit(
@@ -6201,7 +6270,8 @@ def _handle_login_rate_limit(exc: discord.HTTPException) -> None:
         )
 
     print(
-        f"Discord login rate-limited (429{', global block' if is_global else ''}). "
+        f"Discord login rate-limited (429"
+        f"{', global block' if is_global else (', Cloudflare IP ban' if is_cloudflare else '')}). "
         f"Attempt {attempt}/{max_attempts}. Health check stays up; waiting {wait:.0f}s "
         "before a fresh login retry..."
     )
