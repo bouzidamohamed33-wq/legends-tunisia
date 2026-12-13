@@ -4780,6 +4780,19 @@ def _can_punish_target(moderator: discord.Member, target: discord.Member) -> boo
     return True
 
 
+def _can_warn_target(moderator: discord.Member, target: discord.Member) -> bool:
+    """Warns are open to staff on anyone, including the Head Admin and the server owner.
+
+    Unlike ban/timeout/mute, there is no role-hierarchy or immunity check here: staff may
+    warn members above them. Only bots and self-warns are refused.
+    """
+    if target.bot:
+        return False
+    if target.id == moderator.id:
+        return False
+    return True
+
+
 def _is_ban_timeout_immune(member: discord.Member) -> bool:
     return _member_has_any_role(member, BAN_TIMEOUT_IMMUNE_ROLE_IDS)
 
@@ -5332,10 +5345,9 @@ class PanelWarnModal(discord.ui.Modal, title="Warn Member"):
             return await interaction.followup.send("❌ Ma l9itch had el membre (mention wla ID s7i7).", ephemeral=True)
 
         moderator = interaction.user
-        if not _can_punish_target(moderator, member):
-            return await interaction.followup.send("You cannot punish this member.", ephemeral=True)
-        if _is_ban_timeout_immune(member):
-            return await interaction.followup.send("❌ Ma tnajemch t-warni had el membre (role protégé).", ephemeral=True)
+        # Staff can warn anyone, Head Admin and server owner included (no hierarchy/immunity check).
+        if not _can_warn_target(moderator, member):
+            return await interaction.followup.send("You cannot warn this member.", ephemeral=True)
 
         reason = self.reason_input.value or "No reason provided"
         ctx = _PanelCtx(interaction)

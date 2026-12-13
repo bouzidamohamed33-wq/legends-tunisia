@@ -110,13 +110,13 @@ Panel-only — pas de commande `?ban`/`?timeout`/etc. Tout passe par le [Moderat
 | ⏱️ **Timeout** | Timeout Discord (max 28j). | Moderate Members |
 | 🔇 **Chat Mute** | Chat mute (rôle + timeout + suppression auto messages). | Moderate Members |
 | 🔈 **Voice Mute** | Voice mute (rôle + server mute en vocal). | Moderate Members |
-| ⚠️ **Warn** | Avertissement + rôles auto. | — (rôle Staff suffit) |
+| ⚠️ **Warn** | Avertissement + rôles auto. Marche sur tout le monde, Head Admin et owner du serveur inclus (pas de check hiérarchie). | — (rôle Staff suffit) |
 | 📋 **Warnings** | Compteur warnings. | — (rôle Staff suffit) |
 | 🧹 **Clear Warn** | Efface warnings (`all` ou un nombre) + sync rôles/mutes. | — (rôle Staff suffit) |
 | 🔓 **Untimeout** | Retire chat mute. | Moderate Members |
 | 🔊 **Unmute** | Retire voice mute. | Moderate Members |
 
-Le rôle **Giveaway Admin** est protégé (`_is_ban_timeout_immune`) contre Ban/Timeout/Chat Mute/Voice Mute/Warn — impossible à punir par ces 5 boutons, quel que soit le staff qui essaie.
+Le rôle **Giveaway Admin** est protégé (`_is_ban_timeout_immune`) contre Ban/Timeout/Chat Mute/Voice Mute — impossible à punir par ces 4 boutons (le Warn, lui, marche sur le Head Admin et l'owner), quel que soit le staff qui essaie.
 
 ### Système warn (3 warns)
 
