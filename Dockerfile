@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot.py welcome_card.py punishment_card.py level_up_card.py bot_all_in_one.py .env.example ./
 COPY punshmentimg/ ./punshmentimg/
+COPY assets/ ./assets/
 RUN mkdir -p data
 # Bake levels into the image so redeploys restore the last committed snapshot
 # (Render Free has no persistent disk — runtime saves are lost without this).
