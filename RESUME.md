@@ -1,6 +1,6 @@
 # Legends Tunisia Bot — Résumé complet
 
-**Préfixe :** `?`  
+**Préfixe :** `!`  
 **Fichier principal :** `bot.py`  
 **Build :** `2026-07-08-rate-limit-safe`  
 **Deploy :** Render (`legends-tunisisa.onrender.com`) ou `python bot.py` en local
@@ -139,7 +139,7 @@ Le rôle **Giveaway Admin** est protégé (`_is_ban_timeout_immune`) contre Ban/
 
 ## Staff Panel (`?staffpanel`)
 
-**Manage Server** requis pour poster le panel et pour la plupart des boutons (Giveaway = rôle Giveaway Admin, Test Punishment = Staff punishment). Chaque bouton appelle exactement la même commande que sa version `?` — même comportement, juste un member picker/modal au lieu de taper la commande.
+**Manage Server** requis pour poster le panel et pour la plupart des boutons (Giveaway = rôle Giveaway Admin, Test Punishment = Staff punishment). Chaque bouton appelle exactement la même commande que sa version `!` — même comportement, juste un member picker/modal au lieu de taper la commande.
 
 | Bouton | Équivaut à |
 |--------|-----------|
@@ -271,7 +271,7 @@ Version réduite (Pydroid) : join-to-create lounge + `!level` simplifié. Pas de
 
 ---
 
-## Liste rapide — toutes les commandes `?`
+## Liste rapide — toutes les commandes `!`
 
 ```
 ?ping
@@ -293,7 +293,7 @@ Version réduite (Pydroid) : join-to-create lounge + `!level` simplifié. Pas de
 ?staffpanel
 ```
 
-Slash uniquement (pas de version `?`):
+Slash uniquement (pas de version `!`):
 - `/postroles`, `/ticketpanel` — postent chacun leur panel (member-facing).
 
 Punishment (ban/timeout/mute/warn/...) : boutons du `?moderationpanel` uniquement, pas de commande texte. Panel staff général (diagnostics/syncroles/testwelcome/giveaway/stop/kickuser/testpunishment) : `?staffpanel`.

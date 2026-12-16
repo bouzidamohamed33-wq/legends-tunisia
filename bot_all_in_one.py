@@ -77,7 +77,7 @@ intents.guilds = True
 intents.message_content = True
 intents.members = True
 
-COMMAND_PREFIX = "?"
+COMMAND_PREFIX = "!"
 bot = commands.Bot(command_prefix=COMMAND_PREFIX, intents=intents, status=discord.Status.dnd)
 owners = {}
 user_levels = {}

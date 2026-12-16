@@ -3,6 +3,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from warn_card import BACKGROUND_PATH as WARN_BACKGROUND_PATH, build_warn_card
+
 PUNISHMENT_DIR = Path(__file__).parent / "punshmentimg"
 
 TEMPLATES = {
@@ -10,7 +12,7 @@ TEMPLATES = {
     "timeout": PUNISHMENT_DIR / "TIMEOUT.jpg",
     "chatmute": PUNISHMENT_DIR / "CHATMUTE.jpg",
     "voicemute": PUNISHMENT_DIR / "VOICEMUTE.jpg",
-    "warn": PUNISHMENT_DIR / "warning.jpg",
+    "warn": Path(WARN_BACKGROUND_PATH),  # Soul Society banner, drawn by warn_card.py
 }
 
 LABELS = {
@@ -158,6 +160,9 @@ async def build_punishment_card(
     reason: str,
     punishment_type: str,
 ) -> io.BytesIO:
+    if punishment_type == "warn":
+        return await build_warn_card(member, punisher, reason or "No reason provided")
+
     template_path = TEMPLATES.get(punishment_type)
     if not template_path or not template_path.is_file():
         raise FileNotFoundError(

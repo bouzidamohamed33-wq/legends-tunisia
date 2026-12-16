@@ -245,7 +245,7 @@ intents.guilds = True
 intents.message_content = True
 intents.members = True
 
-COMMAND_PREFIX = "?"
+COMMAND_PREFIX = "!"
 bot = commands.Bot(command_prefix=COMMAND_PREFIX, intents=intents, status=discord.Status.dnd)
 _startup_done = False
 _punishment_post_count = 0
@@ -5566,7 +5566,7 @@ def _build_punishment_panel_embed() -> discord.Embed:
         title="🛡️ Moderation Panel",
         description=(
             "Staff only. Click a button, type the member's **ID or @mention** "
-            "and a reason — no need to remember the `?` commands.\n\n"
+            "and a reason — no need to remember the `!` commands.\n\n"
             "🔨 **Ban** · ⏱️ **Timeout** · 🔇 **Chat Mute** · 🔈 **Voice Mute** · ⚠️ **Warn**\n"
             "📋 **Warnings** (check count) · 🧹 **Clear Warn** · 🔓 **Untimeout** · 🔊 **Unmute**"
         ),
