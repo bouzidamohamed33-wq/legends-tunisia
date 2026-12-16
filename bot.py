@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from welcome_card import build_welcome_card, AVATAR_SIZE, AVATAR_POSITION, FONT_SIZE
 from punishment_card import LABELS as PUNISHMENT_LABELS, build_punishment_card
 from level_up_card import build_level_up_card
+from level_up_gif import build_level_up_gif
 
 load_dotenv()
 
@@ -3339,6 +3340,49 @@ def _active_level_role_milestones() -> list[tuple[int, int]]:
     return sorted([(lvl, rid) for lvl, rid in LEVEL_ROLE_MILESTONES.items() if rid > 0])
 
 
+def _format_minutes_short(minutes: int) -> str:
+    minutes = max(0, int(minutes))
+    days, rest = divmod(minutes, 1440)
+    hours, mins = divmod(rest, 60)
+    if days:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    return f"{mins}m"
+
+
+def _level_card_texts(member: discord.Member, level: int) -> tuple[str, str]:
+    """(CURRENT RANK, NEXT MILESTONE) lines for the level-up card."""
+    milestones = _active_level_role_milestones()
+    rank = "Unranked"
+    for lvl, rid in milestones:
+        if level >= lvl:
+            role = member.guild.get_role(rid)
+            rank = role.name if role else f"Level {lvl}"
+
+    upcoming = [(lvl, rid) for lvl, rid in milestones if lvl > level]
+    if not upcoming:
+        return rank, "Max rank reached"
+    next_lvl, next_rid = upcoming[0]
+    role = member.guild.get_role(next_rid)
+    minutes = max(user_levels.get(member.id, {}).get("voice_minutes", 0), _voice_minutes_for_level(level))
+    left = _voice_minutes_for_level(next_lvl) - minutes
+    label = f"Level {next_lvl}" + (f" · {role.name}" if role else "")
+    return rank, f"{label} ({_format_minutes_short(left)} left)"
+
+
+async def _build_level_up_file(member: discord.Member, old_level: int, new_level: int) -> discord.File:
+    """Animated Soul Society GIF; falls back to the old PNG card if the GIF fails."""
+    try:
+        rank, milestone = _level_card_texts(member, new_level)
+        buffer = await build_level_up_gif(member, old_level, new_level, rank, milestone)
+        return discord.File(buffer, filename="level_up.gif")
+    except Exception as exc:
+        print(f"Level-up GIF failed for {member.id}, using PNG card: {exc}")
+        buffer = await build_level_up_card(member, old_level, new_level)
+        return discord.File(buffer, filename="level_up.png")
+
+
 def _level_role_ids_for_level(level: int) -> list[int]:
     return [rid for lvl, rid in _active_level_role_milestones() if level >= lvl]
 
@@ -3856,10 +3900,9 @@ async def update_voice_levels_task():
             f"🎉 {member.mention} reached **Level {new_level}**! (was {old_level}){role_note}"
         )
         try:
-            buffer = await build_level_up_card(member, old_level, new_level)
             await log_channel.send(
                 content=content_msg,
-                file=discord.File(buffer, filename="level_up.png"),
+                file=await _build_level_up_file(member, old_level, new_level),
             )
         except Exception as exc:
             print(f"Level-up card failed for {member.id}: {exc}")
@@ -4112,10 +4155,9 @@ async def test_level_cmd(
 
     content_msg = f"🎉 {target.mention} reached **Level {new_level}**! (was {old_level}) *(test)*"
     try:
-        buffer = await build_level_up_card(target, old_level, new_level)
         await ctx.send(
             content=content_msg,
-            file=discord.File(buffer, filename="level_up.png"),
+            file=await _build_level_up_file(target, old_level, new_level),
         )
     except Exception as e:
         await ctx.send(f"Level card test failed: {e}")
@@ -4951,7 +4993,9 @@ async def _post_punishment_card(
 ):
     moderator = punisher or ctx.author
     try:
-        buffer = await build_punishment_card(target, moderator, reason, punishment_type)
+        buffer = await build_punishment_card(
+            target, moderator, reason, punishment_type, duration=duration
+        )
     except Exception as exc:
         print(f"Punishment card build failed ({punishment_type}): {exc}")
         await ctx.send(f"Punishment card failed: {exc}", delete_after=12)

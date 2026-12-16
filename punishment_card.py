@@ -3,16 +3,27 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from warn_card import BACKGROUND_PATH as WARN_BACKGROUND_PATH, build_warn_card
+from soul_society_card import (
+    BAN_BACKGROUND_PATH,
+    BACKGROUND_PATH as WARN_BACKGROUND_PATH,
+    CHATMUTE_BACKGROUND_PATH,
+    TIMEOUT_BACKGROUND_PATH,
+    VOICEMUTE_BACKGROUND_PATH,
+    build_ban_card,
+    build_chatmute_card,
+    build_timeout_card,
+    build_voicemute_card,
+    build_warn_card,
+)
 
 PUNISHMENT_DIR = Path(__file__).parent / "punshmentimg"
 
 TEMPLATES = {
-    "ban": PUNISHMENT_DIR / "BANNED.jpg",
-    "timeout": PUNISHMENT_DIR / "TIMEOUT.jpg",
-    "chatmute": PUNISHMENT_DIR / "CHATMUTE.jpg",
-    "voicemute": PUNISHMENT_DIR / "VOICEMUTE.jpg",
-    "warn": Path(WARN_BACKGROUND_PATH),  # Soul Society banner, drawn by warn_card.py
+    "ban": Path(BAN_BACKGROUND_PATH),  # Soul Society banner, drawn by soul_society_card.py
+    "timeout": Path(TIMEOUT_BACKGROUND_PATH),  # Soul Society banner, drawn by soul_society_card.py
+    "chatmute": Path(CHATMUTE_BACKGROUND_PATH),  # Soul Society banner, drawn by soul_society_card.py
+    "voicemute": Path(VOICEMUTE_BACKGROUND_PATH),  # Soul Society banner, drawn by soul_society_card.py
+    "warn": Path(WARN_BACKGROUND_PATH),  # Soul Society banner, drawn by soul_society_card.py
 }
 
 LABELS = {
@@ -159,9 +170,18 @@ async def build_punishment_card(
     punisher,
     reason: str,
     punishment_type: str,
+    duration=None,
 ) -> io.BytesIO:
+    if punishment_type == "ban":
+        return await build_ban_card(member, punisher, reason or "No reason provided", duration)
     if punishment_type == "warn":
         return await build_warn_card(member, punisher, reason or "No reason provided")
+    if punishment_type == "timeout":
+        return await build_timeout_card(member, punisher, reason or "No reason provided", duration)
+    if punishment_type == "chatmute":
+        return await build_chatmute_card(member, punisher, reason or "No reason provided", duration)
+    if punishment_type == "voicemute":
+        return await build_voicemute_card(member, punisher, reason or "No reason provided", duration)
 
     template_path = TEMPLATES.get(punishment_type)
     if not template_path or not template_path.is_file():
