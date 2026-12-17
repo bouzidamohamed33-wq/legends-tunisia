@@ -22,6 +22,7 @@ from welcome_card import build_welcome_card, AVATAR_SIZE, AVATAR_POSITION, FONT_
 from punishment_card import LABELS as PUNISHMENT_LABELS, build_punishment_card
 from level_up_card import build_level_up_card
 from level_up_gif import build_level_up_gif
+from rank_gif import build_rank_gif
 
 load_dotenv()
 
@@ -3980,6 +3981,51 @@ async def level_cmd(ctx, member: discord.Member = None):
         return await ctx.send("Bots do not have voice levels.", delete_after=8)
     embed = _format_level_embed(target)
     await ctx.send(embed=embed, delete_after=45)
+
+
+def _voice_position(guild: discord.Guild, user_id: int) -> tuple[int, int]:
+    """(place, total) among this server's members by voice time (1 = most)."""
+    ranked = sorted(
+        (uid for uid, data in user_levels.items() if guild.get_member(uid) is not None),
+        key=lambda uid: _get_user_level_data(uid)["voice_minutes"],
+        reverse=True,
+    )
+    total = len(ranked)
+    if user_id not in ranked:
+        return total + 1, total + 1
+    return ranked.index(user_id) + 1, total
+
+
+@bot.command(name="rank", aliases=["rankcard", "voicerank"])
+async def rank_cmd(ctx, member: discord.Member = None):
+    """Animated voice rank card. Usage: ?rank or ?rank @user"""
+    target = member or ctx.author
+    if target.bot:
+        return await ctx.send("Bots do not have voice levels.", delete_after=8)
+
+    data = _get_user_level_data(target.id)
+    minutes, level = data["voice_minutes"], data["level"]
+    remaining = _minutes_until_next_level(minutes, level)
+    if remaining is None:
+        progress, progress_text = 1.0, "Max level reached"
+    else:
+        start, end = _voice_minutes_for_level(level), _voice_minutes_for_level(level + 1)
+        progress = (minutes - start) / max(1, end - start)
+        progress = max(0.0, min(1.0, progress))
+        progress_text = f"{_format_minutes_short(remaining)} to Level {level + 1} · {int(progress * 100)}%"
+    place, _total = _voice_position(ctx.guild, target.id)
+    rank_name, _milestone = _level_card_texts(target, level)
+
+    async with ctx.typing():
+        try:
+            buffer = await build_rank_gif(
+                target, level, progress, progress_text, f"RANK #{place}",
+                _format_minutes_short(minutes), rank_name,
+            )
+        except Exception as exc:
+            print(f"Rank card failed for {target.id}: {exc}")
+            return await ctx.send(embed=_format_level_embed(target), delete_after=45)
+    await ctx.send(file=discord.File(buffer, filename="rank.gif"))
 
 
 @bot.command(name="checkbot")

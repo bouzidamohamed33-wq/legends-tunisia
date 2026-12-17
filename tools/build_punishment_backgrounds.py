@@ -76,6 +76,24 @@ DESIGNS = {
             "info": ROOT / "assets" / "levelup_ribbon.json",
         },
     },
+    "rank": {
+        "source": ROOT / "punshmentimg" / "rank_banner_template.png",
+        "output": ROOT / "assets" / "rank_bg.png",
+        "boxes": [
+            (575, 469, 770, 506),           # [USER_NAME]
+            (442, 548, 495, 580, "white"),  # [00] in the LEVEL hexagon ("LEVEL" word stays)
+            (755, 512, 912, 538),           # [LEVEL_PROGRESS]
+            (826, 575, 906, 595, "white"),  # RANK #[0]  (redrawn whole)
+            (530, 651, 812, 675),           # TOTAL VOICE TIME: [TIME_HERE]  (redrawn whole)
+            (535, 674, 808, 697),           # CURRENT RANK: [RANK_NAME]      (redrawn whole)
+        ],
+        "ribbon": {  # same sword as the level-up design
+            "polygon": [(84, 138), (160, 103), (177, 103), (187, 109), (185, 124), (173, 150),
+                        (160, 185), (151, 215), (141, 285), (115, 285), (100, 240), (84, 175)],
+            "output": ROOT / "assets" / "rank_ribbon.png",
+            "info": ROOT / "assets" / "rank_ribbon.json",
+        },
+    },
     "chatmute": {
         "source": ROOT / "punshmentimg" / "chatmute_banner_template.png",
         "output": ROOT / "assets" / "chatmute_bg.png",

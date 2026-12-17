@@ -248,12 +248,12 @@ def _draw_embers(frame: Image.Image, embers, i: int) -> None:
         frame.alpha_composite(sprite, (int(x - sprite.width / 2), int(y - sprite.height / 2)))
 
 
-@lru_cache(maxsize=1)
-def _ribbon():
+@lru_cache(maxsize=4)
+def _ribbon(path: str = RIBBON_PATH, info_path: str = RIBBON_INFO_PATH):
     """(padded ribbon image, top-left position on the card) or None if the files are missing."""
     try:
-        sprite = Image.open(RIBBON_PATH).convert("RGBA")
-        with open(RIBBON_INFO_PATH, encoding="utf-8") as f:
+        sprite = Image.open(path).convert("RGBA")
+        with open(info_path, encoding="utf-8") as f:
             info = json.load(f)
     except (OSError, ValueError):
         return None
@@ -263,8 +263,8 @@ def _ribbon():
     return padded, (info["x"] - pad, info["y"] - pad)
 
 
-def _ribbon_box():
-    ribbon = _ribbon()
+def _ribbon_box(path: str = RIBBON_PATH, info_path: str = RIBBON_INFO_PATH):
+    ribbon = _ribbon(path, info_path)
     if ribbon is None:
         return None
     padded, (x, y) = ribbon
@@ -282,8 +282,8 @@ def _ribbon_offset(x: float, y: float, i: int):
     return dx * weight, dy * weight
 
 
-def _draw_ribbon(frame: Image.Image, i: int) -> None:
-    ribbon = _ribbon()
+def _draw_ribbon(frame: Image.Image, i: int, path: str = RIBBON_PATH, info_path: str = RIBBON_INFO_PATH) -> None:
+    ribbon = _ribbon(path, info_path)
     if ribbon is None:
         return
     padded, (ox, oy) = ribbon
@@ -395,16 +395,36 @@ def _render_frames(avatar, name: str, old_level: int, new_level: int, rank: str,
 TRANSPARENT_INDEX = 255  # palette slot kept free: "pixel same as previous frame"
 
 
-def _palette_image(base: Image.Image) -> Image.Image:
-    own = TRANSPARENT_INDEX - len(EXTRA_COLORS)
-    pal = base.quantize(colors=own, method=Image.Quantize.MEDIANCUT)
+# Neutral greys always in the palette: titles, small signs and text stay clean even when
+# the flames use up most of the 256 colours.
+GRAY_RAMP = [(v, v, v) for v in range(16, 256, 12)]
+
+
+def _palette_image(base: Image.Image, samples=()) -> Image.Image:
+    """Palette from the static picture plus a few real frames (so moving colours are in it)."""
+    fixed = EXTRA_COLORS + GRAY_RAMP
+    own = TRANSPARENT_INDEX - len(fixed)
+    source = base
+    if samples:
+        source = Image.new("RGB", (base.width, base.height * (1 + len(samples))))
+        for k, img in enumerate((base, *samples)):
+            source.paste(img, (0, base.height * k))
+    pal = source.quantize(colors=own, method=Image.Quantize.MEDIANCUT)
     colors = pal.getpalette()[: own * 3]
-    for c in EXTRA_COLORS:
+    for c in fixed:
         colors.extend(c)
-    colors.extend((0, 0, 0))  # transparent slot
+    # Only 255 real colours: slot 255 is left out on purpose, so no pixel is ever
+    # mapped to it (it is the "transparent / unchanged" slot, added when saving).
     out = Image.new("P", (1, 1))
-    out.putpalette(colors)
+    out.putpalette(colors, rawmode="RGB")
     return out
+
+
+def _with_transparent_slot(image: Image.Image, palette: Image.Image) -> Image.Image:
+    """Give a quantized frame the full 256-entry palette (slot 255 = transparent)."""
+    colors = palette.getpalette()[: TRANSPARENT_INDEX * 3] + [0, 0, 0]
+    image.putpalette(colors)
+    return image
 
 
 def _indices(image: Image.Image) -> Image.Image:
@@ -412,12 +432,14 @@ def _indices(image: Image.Image) -> Image.Image:
     return Image.frombytes("L", image.size, image.tobytes())
 
 
-def _encode_gif(base: Image.Image, frames) -> io.BytesIO:
-    palette = _palette_image(base)
-    base_p = base.quantize(palette=palette, dither=Image.Dither.FLOYDSTEINBERG)
-    dynamic = [ARROW_BOX, NEW_BADGE_BOX, RING_BOX, MOON_BOX, *EMBER_ZONES]
-    if _ribbon_box():
-        dynamic.append(_ribbon_box())
+def _encode_gif(base: Image.Image, frames, dynamic=None, frame_ms: int = FRAME_MS) -> io.BytesIO:
+    """frames: RGB images; dynamic: the boxes that can change (everything else is static)."""
+    palette = _palette_image(base, samples=(frames[0], frames[len(frames) // 2]))
+    base_p = _with_transparent_slot(base.quantize(palette=palette, dither=Image.Dither.FLOYDSTEINBERG), palette)
+    if dynamic is None:
+        dynamic = [ARROW_BOX, NEW_BADGE_BOX, RING_BOX, MOON_BOX, *EMBER_ZONES]
+        if _ribbon_box():
+            dynamic.append(_ribbon_box())
 
     # 1. Full frames: the dithered static picture + the moving areas on top.
     full_frames = []
@@ -448,7 +470,7 @@ def _encode_gif(base: Image.Image, frames) -> io.BytesIO:
         format="GIF",
         save_all=True,
         append_images=out_frames[1:],
-        duration=FRAME_MS,
+        duration=frame_ms,
         loop=0,
         optimize=False,
         disposal=1,           # keep the previous frame under the next one
