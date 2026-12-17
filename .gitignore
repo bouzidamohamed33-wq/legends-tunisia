@@ -4,6 +4,8 @@ __pycache__/
 .venv/
 venv/
 .claude/
+# Test pictures made by the preview scripts (not needed by the bot)
+preview_output/
 
 # --- GitHub default ---
 # Byte-compiled / optimized / DLL files

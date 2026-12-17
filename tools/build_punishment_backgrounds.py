@@ -94,6 +94,23 @@ DESIGNS = {
             "info": ROOT / "assets" / "rank_ribbon.json",
         },
     },
+    "voicepanel": {  # temp voice control panel banner (voice_panel_gif.py)
+        "source": ROOT / "punshmentimg" / "voice_panel_template.jpg",
+        "output": ROOT / "assets" / "voice_panel_bg.png",
+        "boxes": [
+            (119, 226, 226, 255),    # [OWNER]
+            (433, 226, 564, 255),    # [CHANNEL]
+            (748, 226, 868, 255),    # [PRIVACY]
+            (1062, 226, 1196, 255),  # [MEMBERS]
+            (362, 383, 1000, 466, "full"),  # [CHANNEL_NAME]  (red glow: refill the whole box)
+            (489, 527, 553, 552),    # [TIME]  (inside the "Created" pill)
+            (118, 687, 202, 715),    # [LIMIT]
+            (370, 687, 478, 715),    # [REGION]
+            (622, 687, 738, 715),    # [BITRATE]
+            (873, 687, 1009, 715),   # [VISIBILITY]
+            (1125, 687, 1214, 715),  # [NSFW]
+        ],
+    },
     "chatmute": {
         "source": ROOT / "punshmentimg" / "chatmute_banner_template.png",
         "output": ROOT / "assets" / "chatmute_bg.png",
@@ -138,7 +155,10 @@ def build(name: str, design: dict) -> None:
     for x0, y0, x1, y1, *mode in design["boxes"]:
         box = hsv[y0:y1, x0:x1]
         bgr = image[y0:y1, x0:x1].astype(int)
-        if mode == ["white"]:
+        if mode == ["full"]:
+            # Plain area (e.g. a glowing title on a flat card): refill the whole box.
+            text = np.full(box.shape[:2], 255, np.uint8)
+        elif mode == ["white"]:
             # Text on a red badge: only the whitish letters (green channel high).
             text = (bgr[..., 1] > 120).astype(np.uint8) * 255
         else:

@@ -8,7 +8,7 @@ import re
 import sys
 import threading
 import time
-from datetime import timedelta
+from datetime import timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from punishment_card import LABELS as PUNISHMENT_LABELS, build_punishment_card
 from level_up_card import build_level_up_card
 from level_up_gif import build_level_up_gif
 from rank_gif import build_rank_gif
+from voice_panel_gif import build_voice_panel_gif
 
 load_dotenv()
 
@@ -831,6 +832,7 @@ async def _create_join_to_create_room(member, trigger_channel):
             connect=True,
             send_messages=True,
             manage_channels=True,
+            manage_messages=True,
             read_message_history=True,
         )
 
@@ -1121,18 +1123,20 @@ async def _restore_room_join_permissions(channel, guild):
         return
 
     everyone = guild.default_role
+    muted = channel.id in room_muted
     await channel.set_permissions(
         everyone,
         view_channel=False,
         connect=False,
         send_messages=False,
+        speak=False if muted else None,
     )
     for role in _lounge_access_roles(guild):
         await channel.set_permissions(
             role,
-            view_channel=True,
+            view_channel=channel.id not in room_hidden,
             connect=True,
-            speak=True,
+            speak=not muted,
             send_messages=True,
         )
 
@@ -1282,10 +1286,25 @@ async def _transfer_room_ownership(
             new_owner,
             revoke_old_owner=(transfer_reason != "manual"),
         )
+    else:
+        await channel.set_permissions(
+            new_owner, view_channel=True, connect=True, speak=True, send_messages=True, manage_channels=True
+        )
+    room_auto_locked.discard(channel.id)
+    if channel.id in room_muted:
+        await _set_room_muted(channel, True)  # the new owner is the one who can speak
+    if transfer_reason == "manual":
+        _room_event(channel.id, "🔁", f"{new_owner.mention} got the room from <@{former_owner_id}>", refresh=False)
+    elif transfer_reason == "claim":
+        _room_event(channel.id, "👑", f"{new_owner.mention} claimed the room", refresh=False)
+    else:
+        _room_event(channel.id, "👑", f"{new_owner.mention} became the owner (the owner left)", refresh=False)
     kind = room_kinds.get(channel.id, "lounge")
     await _send_room_control_panel(channel, new_owner, kind=kind)
     if transfer_reason == "manual":
         notice = f"👑 {new_owner.mention} is now the room owner (transferred by the previous owner)."
+    elif transfer_reason == "claim":
+        notice = f"👑 {new_owner.mention} claimed the room — the owner had left."
     else:
         notice = (
             f"👑 {new_owner.mention} is now the room owner "
@@ -1336,8 +1355,8 @@ def _schedule_owner_transfer(channel: discord.VoiceChannel, former_owner_id: int
     owner_transfer_tasks[channel.id] = task
 
 
-async def _send_room_control_panel(channel, owner, embed=None, *, kind="lounge"):
-    """Post control panel embed + buttons in the voice channel text chat."""
+async def _send_legacy_room_panel(channel, owner, embed=None, *, kind="lounge"):
+    """The classic embed + buttons panel (used only if the new panel cannot be sent)."""
     if embed is None:
         embed = _build_room_panel_embed(owner, channel, kind)
 
@@ -1380,6 +1399,1088 @@ async def _send_room_control_panel(channel, owner, embed=None, *, kind="lounge")
         except discord.HTTPException as retry_exc:
             print(f"Control panel fallback send failed in {channel.name}: {retry_exc.text}")
 
+
+
+# ==================================================
+# Temp voice control panel — "Voice Command Center" (Components V2 + animated banner)
+# ==================================================
+# The panel is one message in the room's text chat: the animated Soul Society banner
+# (voice_panel_gif.py), quick-action buttons, Auto-Lock / Anti-Raid toggles, the
+# "More controls..." menu and the recent activity. It is edited in place whenever the
+# room changes. Buttons/menu are DynamicItems (custom_id "tv:<action>:<channel id>" /
+# "tvm:<channel id>"), so they keep working after a restart without re-registering.
+
+TUNIS_TZ = timezone(timedelta(hours=1))  # Tunisia: UTC+1 all year
+PANEL_ACCENT = 0xE0283C
+PANEL_BANNER_NAME = "voice_panel.gif"
+PANEL_REFRESH_DELAY = 1.5        # seconds: several changes in a row → one panel edit
+ROOM_ACTIVITY_MAX = 60           # entries kept per room (the panel shows the last 5)
+ANTI_RAID_DEFAULT_DAYS = 7
+ANTI_RAID_MAX_DAYS = 365
+ANTI_RAID_FLOOD_JOINS = 5        # this many joins ...
+ANTI_RAID_FLOOD_WINDOW = 15.0    # ... within this many seconds locks the room
+
+room_panel_messages: dict[int, int] = {}          # voice channel id -> panel message id
+room_blocked: dict[int, set[int]] = {}            # never allowed in, even when unlocked
+room_hidden: set[int] = set()
+room_muted: set[int] = set()                      # only the owner can speak
+room_auto_lock: set[int] = set()                  # Auto-Lock switched on
+room_auto_locked: set[int] = set()                # locked by Auto-Lock (re-opened when the owner is back)
+room_anti_raid: dict[int, int] = {}               # Anti-Raid on: minimum account age in days
+room_activity: dict[int, list[tuple[float, str]]] = {}
+room_time_spent: dict[int, dict[int, float]] = {}  # finished visits, seconds per member
+room_join_started: dict[int, dict[int, float]] = {}  # members in the room now: join time
+room_text_channels: dict[int, int] = {}           # voice channel id -> its private text channel id
+_room_join_burst: dict[int, list[float]] = {}
+_panel_refresh_tasks: dict[int, asyncio.Task] = {}
+_panel_refresh_dirty: set[int] = set()
+_panel_banner_keys: dict[int, tuple] = {}
+
+REGION_LABELS = {
+    None: "Auto",
+    "rotterdam": "Rotterdam",
+    "us-east": "US East",
+    "us-central": "US Central",
+    "us-south": "US South",
+    "us-west": "US West",
+    "brazil": "Brazil",
+    "india": "India",
+    "japan": "Japan",
+    "hongkong": "Hong Kong",
+    "singapore": "Singapore",
+    "south-korea": "South Korea",
+    "southafrica": "South Africa",
+    "sydney": "Sydney",
+}
+BITRATE_CHOICES_KBPS = (8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384)
+
+MENU_OPTIONS = [
+    ("region", "Region", "Pick the voice server location", "🌍"),
+    ("bitrate", "Bitrate", "Audio quality for this room", "🎚️"),
+    ("activity", "Activity log", "Everything that happened in this room", "📜"),
+    ("permissions", "Permissions", "Who is let in, kept out, and the room's access", "🔑"),
+    ("usertime", "User activity", "Time each member spent here", "📊"),
+    ("clone", "Clone room", "Same settings, new room, and moves you there", "📑"),
+    ("reset", "Reset room", "Back to the server defaults", "🔄"),
+    ("mute", "Mute room", "Only you can speak", "🔇"),
+    ("invite", "Invite link", "A one-hour invite to this room", "🔗"),
+    ("textcreate", "Create text channel", "A private text channel for this room", "💬"),
+    ("textdelete", "Delete text channel", "Remove the linked text channel", "🗑️"),
+    ("delete", "Delete room", "Close this room for everyone", "⛔"),
+]
+
+
+def _is_room_staff(member) -> bool:
+    return isinstance(member, discord.Member) and (
+        member.guild_permissions.manage_guild or _member_has_any_role(member, STAFF_ROLE_IDS)
+    )
+
+
+def _room_humans(channel) -> list:
+    return [m for m in channel.members if not m.bot]
+
+
+def _room_event(channel_id: int, emoji: str, text: str, *, refresh: bool = True) -> None:
+    """Add a line to the room's activity log (and update the panel)."""
+    log = room_activity.setdefault(channel_id, [])
+    log.append((time.time(), f"{emoji} {text}"))
+    del log[:-ROOM_ACTIVITY_MAX]
+    if refresh:
+        _schedule_panel_refresh(channel_id)
+
+
+def _room_display_name(channel) -> str:
+    """Room name without the 🔞 label and the '<emoji>|' of lounge rooms."""
+    name = _desired_room_name(channel) or channel.name
+    name = _strip_legacy_room_mark(_strip_nsfw_room_prefix(name))
+    if room_kinds.get(channel.id) == "lounge" and "|" in name[:6]:
+        name = name.split("|", 1)[1]
+    return name.strip() or channel.name
+
+
+def _format_seconds(seconds: float) -> str:
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _panel_banner_info(channel, owner) -> dict:
+    cid = channel.id
+    limit = channel.user_limit or 0
+    name = _room_display_name(channel)
+    created = channel.created_at.astimezone(TUNIS_TZ).strftime("%I:%M %p").lstrip("0")
+    region = channel.rtc_region
+    region = getattr(region, "value", region)
+    return {
+        "owner": owner.display_name if owner else "Nobody",
+        "channel": name,
+        "channel_name": name,
+        "privacy": "Locked" if cid in locked_rooms else "Public",
+        "members": f"{len(_room_humans(channel))} / {limit if limit else '∞'}",
+        "created": created,
+        "limit": str(limit) if limit else "None",
+        "region": REGION_LABELS.get(region, str(region).replace("-", " ").title()),
+        "bitrate": f"{channel.bitrate // 1000} kbps",
+        "visibility": "Hidden" if cid in room_hidden else "Visible",
+        "nsfw": "On" if room_nsfw_enabled.get(cid) else "Off",
+    }
+
+
+def _banner_key(info: dict, owner) -> tuple:
+    return tuple(sorted(info.items())) + ((str(owner.display_avatar.url) if owner else ""),)
+
+
+async def _render_panel_banner(owner, info: dict):
+    if owner is None:
+        return None
+    try:
+        data = await build_voice_panel_gif(owner, info)
+        return discord.File(data, filename=PANEL_BANNER_NAME)
+    except Exception as exc:
+        print(f"Voice panel banner failed: {exc}")
+        return None
+
+
+class TempVoiceButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tv:(?P<action>[a-z_]+):(?P<cid>[0-9]+)"):
+    def __init__(self, action: str, channel_id: int, *, label=None, emoji=None,
+                 style: discord.ButtonStyle = discord.ButtonStyle.secondary):
+        super().__init__(
+            discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=f"tv:{action}:{channel_id}")
+        )
+        self.action = action
+        self.channel_id = channel_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["action"], int(match["cid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await _tv_dispatch(interaction, self.action, self.channel_id)
+
+
+class TempVoiceMenu(discord.ui.DynamicItem[discord.ui.Select], template=r"tvm:(?P<cid>[0-9]+)"):
+    def __init__(self, channel_id: int, *, muted: bool = False):
+        options = []
+        for value, label, description, emoji in MENU_OPTIONS:
+            if value == "mute" and muted:
+                label, description, emoji = "Unmute room", "Everyone can speak again", "🔊"
+            options.append(discord.SelectOption(label=label, value=value, description=description, emoji=emoji))
+        super().__init__(
+            discord.ui.Select(
+                placeholder="More controls...",
+                min_values=1,
+                max_values=1,
+                options=options,
+                custom_id=f"tvm:{channel_id}",
+            )
+        )
+        self.channel_id = channel_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["cid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        values = getattr(self.item, "values", None) or (interaction.data or {}).get("values") or []
+        if not values:
+            return await interaction.response.defer()
+        await _tv_dispatch(interaction, f"menu_{values[0]}", self.channel_id)
+        # Re-draw the panel so the menu shows "More controls..." again (picking the
+        # same option twice in a row would otherwise do nothing).
+        _schedule_panel_refresh(self.channel_id)
+
+
+def _recent_activity_text(channel_id: int) -> str:
+    entries = room_activity.get(channel_id, [])[-5:]
+    lines = [f"<t:{int(ts)}:t> {text}" for ts, text in reversed(entries)]
+    return "### 🕒 Recent activity\n" + ("\n".join(lines) if lines else "-# Nothing yet.")
+
+
+def _build_panel_view(channel, owner, *, has_banner: bool = True) -> discord.ui.LayoutView:
+    cid = channel.id
+    grey, blue = discord.ButtonStyle.secondary, discord.ButtonStyle.primary
+    red, green = discord.ButtonStyle.danger, discord.ButtonStyle.success
+    locked, hidden = cid in locked_rooms, cid in room_hidden
+
+    def button(action, label, emoji, style=grey):
+        return TempVoiceButton(action, cid, label=label, emoji=emoji, style=style)
+
+    rows = [
+        [button("lock", "Lock", "🔒", blue if locked else grey),
+         button("unlock", "Unlock", "🔓", grey if locked else blue),
+         button("limit", "Limit", "👥")],
+        [button("rename", "Rename", "✏️"), button("access", "Access", "🤝")],
+        [button("block", "Block", "⛔"), button("kick", "Kick", "👢"), button("transfer", "Transfer", "🔁")],
+        [button("claim", "Claim", "👑"),
+         button("hide", "Show" if hidden else "Hide", "🙈" if hidden else "👁️", blue if hidden else grey)],
+        [button("clear", "Clear Chat", "🗑️", red), button("nsfw", "18+ Mode", "🔞", red)],
+    ]
+
+    humans = len(_room_humans(channel))
+    created_ts = int(channel.created_at.timestamp())
+    owner_text = owner.mention if owner else "nobody"
+    container = discord.ui.Container(accent_colour=PANEL_ACCENT)
+    if has_banner:
+        container.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{PANEL_BANNER_NAME}")))
+    container.add_item(discord.ui.TextDisplay(
+        f"Owner {owner_text} · created <t:{created_ts}:R> · {humans} in the room"
+    ))
+    container.add_item(discord.ui.TextDisplay("### ⚡ Quick actions\n-# Fast • simple • effective"))
+    for row in rows:
+        container.add_item(discord.ui.ActionRow(*row))
+    container.add_item(discord.ui.Separator())
+    container.add_item(discord.ui.TextDisplay("### 🎛️ Advanced controls"))
+
+    auto_on = cid in room_auto_lock
+    container.add_item(discord.ui.Section(
+        discord.ui.TextDisplay("**🔐 Auto-Lock**\n-# Locks the room while its owner is away"),
+        accessory=button("autolock", "On" if auto_on else "Off", None, green if auto_on else grey),
+    ))
+    days = room_anti_raid.get(cid)
+    if days is None:
+        raid_text = "Stops join floods and brand-new accounts"
+    elif days == 0:
+        raid_text = "Stops join floods"
+    else:
+        raid_text = f"Stops join floods and accounts newer than {days} day{'s' if days != 1 else ''}"
+    container.add_item(discord.ui.Section(
+        discord.ui.TextDisplay(f"**🛡️ Anti-Raid**\n-# {raid_text}"),
+        accessory=button("antiraid", "On" if days is not None else "Off", None, green if days is not None else grey),
+    ))
+    container.add_item(discord.ui.ActionRow(TempVoiceMenu(cid, muted=cid in room_muted)))
+    container.add_item(discord.ui.Separator())
+    container.add_item(discord.ui.TextDisplay(_recent_activity_text(cid)))
+    container.add_item(discord.ui.TextDisplay("-# Temp Voice • Soul Society"))
+
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(container)
+    return view
+
+
+def _is_voice_panel_message(message) -> bool:
+    return bool(
+        bot.user
+        and message.author.id == bot.user.id
+        and getattr(message.flags, "components_v2", False)
+    )
+
+
+async def _find_room_panel_message(channel):
+    """The panel message id (looked up in the chat after a restart)."""
+    mid = room_panel_messages.get(channel.id)
+    if mid:
+        return mid
+    try:
+        async for message in channel.history(limit=50):
+            if _is_voice_panel_message(message):
+                room_panel_messages[channel.id] = message.id
+                return message.id
+    except discord.HTTPException:
+        pass
+    return None
+
+
+async def _refresh_room_panel(channel) -> None:
+    mid = await _find_room_panel_message(channel)
+    if not mid:
+        return
+    owner = channel.guild.get_member(owners.get(channel.id) or 0)
+    info = _panel_banner_info(channel, owner)
+    key = _banner_key(info, owner)
+    message = channel.get_partial_message(mid)
+    try:
+        if key != _panel_banner_keys.get(channel.id):
+            banner = await _render_panel_banner(owner, info)
+            view = _build_panel_view(channel, owner, has_banner=banner is not None)
+            await message.edit(view=view, attachments=[banner] if banner else [])
+            _panel_banner_keys[channel.id] = key
+        else:
+            await message.edit(view=_build_panel_view(channel, owner))  # banner unchanged: keep it
+    except discord.NotFound:
+        room_panel_messages.pop(channel.id, None)
+        _panel_banner_keys.pop(channel.id, None)
+    except discord.HTTPException as exc:
+        print(f"Voice panel update failed in {channel.id}: {exc.status} {exc.text}")
+
+
+async def _panel_refresh_loop(channel_id: int) -> None:
+    try:
+        while channel_id in _panel_refresh_dirty:
+            await asyncio.sleep(PANEL_REFRESH_DELAY)
+            _panel_refresh_dirty.discard(channel_id)
+            channel = bot.get_channel(channel_id)
+            if not isinstance(channel, discord.VoiceChannel) or not _is_tracked_temp_room(channel_id):
+                return
+            await _refresh_room_panel(channel)
+    except Exception as exc:
+        print(f"Voice panel refresh error for {channel_id}: {exc}")
+    finally:
+        _panel_refresh_dirty.discard(channel_id)
+        if _panel_refresh_tasks.get(channel_id) is asyncio.current_task():
+            _panel_refresh_tasks.pop(channel_id, None)
+
+
+def _schedule_panel_refresh(channel_id: int) -> None:
+    _panel_refresh_dirty.add(channel_id)
+    task = _panel_refresh_tasks.get(channel_id)
+    if task is not None and not task.done():
+        return  # the running loop picks the change up
+    _panel_refresh_tasks[channel_id] = asyncio.create_task(_panel_refresh_loop(channel_id))
+
+
+async def _send_room_control_panel(channel, owner, embed=None, *, kind="lounge"):
+    """Post the Voice Command Center panel in the voice channel text chat (replaces the old one)."""
+    old_id = room_panel_messages.pop(channel.id, None)
+    if old_id:
+        try:
+            await channel.get_partial_message(old_id).delete()
+        except discord.HTTPException:
+            pass
+    if not room_activity.get(channel.id):
+        _room_event(channel.id, "🆕", f"{owner.mention} created the room", refresh=False)
+
+    try:
+        info = _panel_banner_info(channel, owner)
+        banner = await _render_panel_banner(owner, info)
+        view = _build_panel_view(channel, owner, has_banner=banner is not None)
+        kwargs = {"view": view, "allowed_mentions": discord.AllowedMentions(users=[owner], roles=False, everyone=False)}
+        if banner:
+            kwargs["file"] = banner
+        message = await channel.send(**kwargs)
+        room_panel_messages[channel.id] = message.id
+        if banner:
+            _panel_banner_keys[channel.id] = _banner_key(info, owner)
+        return
+    except discord.Forbidden:
+        pass  # the old panel below reports the missing permission
+    except Exception as exc:
+        print(f"Voice Command Center panel failed in {channel.name}: {exc} — sending the classic panel")
+    await _send_legacy_room_panel(channel, owner, embed, kind=kind)
+
+
+# ---------- button / menu handlers ----------
+async def _tv_reply(interaction: discord.Interaction, text: str) -> None:
+    if interaction.response.is_done():
+        await interaction.followup.send(text, ephemeral=True)
+    else:
+        await interaction.response.send_message(text, ephemeral=True)
+
+
+async def _tv_dispatch(interaction: discord.Interaction, action: str, channel_id: int) -> None:
+    guild = interaction.guild
+    channel = guild.get_channel(channel_id) if guild else None
+    if not isinstance(channel, discord.VoiceChannel):
+        return await _tv_reply(interaction, "This room no longer exists.")
+    if action == "claim":
+        return await _tv_claim(interaction, channel)
+    if interaction.user.id != owners.get(channel_id):
+        return await _tv_reply(
+            interaction,
+            "Only the room owner can use these controls. If the owner left, join the room and press **Claim**.",
+        )
+    handler = _TV_HANDLERS.get(action)
+    if handler is None:
+        return await _tv_reply(interaction, "This control is not available anymore.")
+    try:
+        await handler(interaction, channel)
+    except discord.Forbidden:
+        await _tv_reply(interaction, "I am missing a permission for that (check **Manage Channels** / **Move Members**).")
+    except discord.HTTPException as exc:
+        await _tv_reply(interaction, f"Discord refused that action. ({exc.text or exc.status})")
+
+
+async def _tv_lock(interaction, channel, locked: bool):
+    await interaction.response.defer(ephemeral=True)
+    status_ok = await _set_room_locked(channel, locked=locked)
+    room_auto_locked.discard(channel.id)
+    word = "locked" if locked else "unlocked"
+    _room_event(channel.id, "🔒" if locked else "🔓", f"{interaction.user.mention} {word} the room")
+    if locked:
+        text = ("Room locked — **@everyone** cannot join. Only **Staff**, the room owner "
+                "and **Trusted** members can connect.")
+    else:
+        text = "Room unlocked — others can join again."
+    await interaction.followup.send(text + ("" if status_ok else ROOM_STATUS_HINT), ephemeral=True)
+
+
+class RoomLimitModal(discord.ui.Modal, title="Member limit"):
+    limit = discord.ui.TextInput(label="Max members (0 = no limit)", placeholder="0 - 99", max_length=2)
+
+    def __init__(self, channel):
+        super().__init__()
+        self.channel = channel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        value = self.limit.value.strip()
+        if not value.isdigit() or not 0 <= int(value) <= 99:
+            return await interaction.response.send_message("Type a number from **0** to **99**.", ephemeral=True)
+        number = int(value)
+        try:
+            await self.channel.edit(user_limit=number, reason=f"Limit set by room owner {interaction.user}")
+        except discord.HTTPException as exc:
+            return await interaction.response.send_message(f"Could not change the limit. ({exc.text})", ephemeral=True)
+        shown = f"**{number}** members" if number else "**no limit**"
+        _room_event(self.channel.id, "👥", f"{interaction.user.mention} set the limit to {shown}")
+        await interaction.response.send_message(f"Member limit set to {shown}.", ephemeral=True)
+
+
+class AntiRaidModal(discord.ui.Modal, title="Anti-Raid"):
+    days = discord.ui.TextInput(
+        label="Block accounts younger than (days)",
+        placeholder="7  (0 = only stop join floods)",
+        default=str(ANTI_RAID_DEFAULT_DAYS),
+        max_length=3,
+    )
+
+    def __init__(self, channel):
+        super().__init__()
+        self.channel = channel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        value = self.days.value.strip()
+        if not value.isdigit() or int(value) > ANTI_RAID_MAX_DAYS:
+            return await interaction.response.send_message(
+                f"Type a number of days from **0** to **{ANTI_RAID_MAX_DAYS}**.", ephemeral=True
+            )
+        days = int(value)
+        room_anti_raid[self.channel.id] = days
+        age = f"accounts newer than **{days}** day{'s' if days != 1 else ''} are kicked out, " if days else ""
+        _room_event(self.channel.id, "🛡️", f"{interaction.user.mention} turned Anti-Raid on")
+        await interaction.response.send_message(
+            f"🛡️ Anti-Raid is on: {age}and {ANTI_RAID_FLOOD_JOINS} joins within "
+            f"{int(ANTI_RAID_FLOOD_WINDOW)}s lock the room. Trusted members and staff are never stopped.",
+            ephemeral=True,
+        )
+
+
+class BlockSelect(discord.ui.UserSelect):
+    """Owner picks members: not blocked yet → blocked (and disconnected), already blocked → unblocked."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        super().__init__(placeholder="Choose members to block / unblock...", min_values=1, max_values=10)
+
+    async def callback(self, interaction: discord.Interaction):
+        channel = interaction.guild.get_channel(self.channel.id)
+        if not channel:
+            return await interaction.response.send_message("Room no longer exists.", ephemeral=True)
+        if interaction.user.id != owners.get(channel.id):
+            return await interaction.response.send_message("Only the room owner can block members.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        blocked = room_blocked.setdefault(channel.id, set())
+        added, removed, skipped, failed = [], [], [], []
+        for picked in self.values:
+            member = picked if isinstance(picked, discord.Member) else interaction.guild.get_member(picked.id)
+            if member is None or member.bot or member.id == interaction.user.id or _is_room_staff(member):
+                skipped.append(getattr(picked, "display_name", str(picked)))
+                continue
+            current = channel.overwrites_for(member)
+            is_blocked = member.id in blocked or (current.connect is False and current.view_channel is False)
+            try:
+                if is_blocked:
+                    await channel.set_permissions(member, overwrite=None, reason=f"Unblocked by {interaction.user}")
+                    blocked.discard(member.id)
+                    removed.append(member.mention)
+                else:
+                    await channel.set_permissions(
+                        member, view_channel=False, connect=False, reason=f"Blocked by room owner {interaction.user}"
+                    )
+                    blocked.add(member.id)
+                    room_trusted.get(channel.id, set()).discard(member.id)
+                    if member.voice and member.voice.channel and member.voice.channel.id == channel.id:
+                        await member.move_to(None, reason=f"Blocked from the room by {interaction.user}")
+                    added.append(member.mention)
+            except discord.HTTPException as exc:
+                failed.append(f"{member.mention} ({exc.text or exc.status})")
+        if added:
+            _room_event(channel.id, "⛔", f"{interaction.user.mention} blocked {', '.join(added)}")
+        if removed:
+            _room_event(channel.id, "✅", f"{interaction.user.mention} unblocked {', '.join(removed)}")
+        lines = []
+        if added:
+            lines.append("⛔ Blocked (can never join this room): " + ", ".join(added))
+        if removed:
+            lines.append("✅ Unblocked: " + ", ".join(removed))
+        if skipped:
+            lines.append("⚠️ Skipped (yourself, bots, staff or not in the server): " + ", ".join(skipped))
+        if failed:
+            lines.append("⚠️ Could not update: " + ", ".join(failed))
+        await interaction.followup.send("\n".join(lines) or "Nothing changed.", ephemeral=True)
+
+
+class BlockView(discord.ui.View):
+    def __init__(self, channel):
+        super().__init__(timeout=120)
+        self.add_item(BlockSelect(channel))
+
+
+def _blocked_list_text(channel) -> str:
+    ids = room_blocked.get(channel.id) or set()
+    return ("Blocked now: " + ", ".join(f"<@{mid}>" for mid in sorted(ids))) if ids else "Nobody is blocked."
+
+
+async def _set_room_hidden(channel, hidden: bool) -> None:
+    guild = channel.guild
+    for role in _lounge_access_roles(guild):
+        overwrite = channel.overwrites_for(role)
+        overwrite.view_channel = not hidden
+        await channel.set_permissions(role, overwrite=overwrite, reason="Room hidden/shown by its owner")
+    if hidden:
+        for staff_role in _get_staff_roles(guild):
+            overwrite = channel.overwrites_for(staff_role)
+            overwrite.view_channel = True
+            overwrite.connect = True
+            await channel.set_permissions(staff_role, overwrite=overwrite)
+        room_hidden.add(channel.id)
+    else:
+        room_hidden.discard(channel.id)
+
+
+async def _set_room_muted(channel, muted: bool) -> None:
+    guild = channel.guild
+    targets = [guild.default_role, *_lounge_access_roles(guild)]
+    for target in targets:
+        overwrite = channel.overwrites_for(target)
+        if muted:
+            overwrite.speak = False
+        else:
+            overwrite.speak = None if target == guild.default_role else True
+        await channel.set_permissions(target, overwrite=overwrite, reason="Room muted/unmuted by its owner")
+    owner = guild.get_member(owners.get(channel.id) or 0)
+    if owner:
+        overwrite = channel.overwrites_for(owner)
+        overwrite.speak = True
+        await channel.set_permissions(owner, overwrite=overwrite)
+    if muted:
+        room_muted.add(channel.id)
+    else:
+        room_muted.discard(channel.id)
+
+
+async def _tv_simple(interaction, channel, action: str):
+    """The quick actions that only need the room and the owner."""
+    user = interaction.user
+    cid = channel.id
+    if action == "limit":
+        return await interaction.response.send_modal(RoomLimitModal(channel))
+    if action == "rename":
+        return await interaction.response.send_modal(RenameModal(channel))
+    if action == "access":
+        return await interaction.response.send_message(
+            "Pick members to **trust** — they can join your room even when it is locked.\n"
+            "Pick someone already trusted to **remove** them.\n" + _trusted_list_text(channel),
+            view=TrustedView(channel),
+            ephemeral=True,
+        )
+    if action == "block":
+        return await interaction.response.send_message(
+            "Pick members to **block** — they can never join your room and are disconnected now.\n"
+            "Pick someone already blocked to **unblock** them.\n" + _blocked_list_text(channel),
+            view=BlockView(channel),
+            ephemeral=True,
+        )
+    if action == "kick":
+        if not [m for m in _room_humans(channel) if m.id != user.id]:
+            return await _tv_reply(interaction, "There is no one else in the room to kick.")
+        return await interaction.response.send_message(
+            "Choose who to disconnect:", view=KickView(channel, user.id), ephemeral=True
+        )
+    if action == "transfer":
+        if not [m for m in _room_humans(channel) if m.id != user.id]:
+            return await _tv_reply(interaction, "There is no one else in the room to transfer ownership to.")
+        return await interaction.response.send_message(
+            "Choose who gets ownership:", view=TransferOwnerView(channel, user.id), ephemeral=True
+        )
+    if action == "hide":
+        hidden = cid not in room_hidden
+        await interaction.response.defer(ephemeral=True)
+        await _set_room_hidden(channel, hidden)
+        _room_event(cid, "🙈" if hidden else "👁️", f"{user.mention} {'hid' if hidden else 'showed'} the room")
+        return await interaction.followup.send(
+            "Room hidden — only you, **Trusted** members and **Staff** can see it." if hidden
+            else "Room visible again in the channel list.",
+            ephemeral=True,
+        )
+    if action == "clear":
+        await interaction.response.defer(ephemeral=True)
+        panel_id = room_panel_messages.get(cid)
+        try:
+            deleted = await channel.purge(
+                limit=500, check=lambda m: m.id != panel_id, reason=f"Chat cleared by room owner {user}"
+            )
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                "I cannot delete messages here (give me **Manage Messages**).", ephemeral=True
+            )
+        _room_event(cid, "🧹", f"{user.mention} cleared the chat ({len(deleted)} messages)")
+        return await interaction.followup.send(f"Deleted **{len(deleted)}** messages.", ephemeral=True)
+    if action == "nsfw":
+        await interaction.response.defer(ephemeral=True)
+        if not _bot_can_rename(channel):
+            return await interaction.followup.send("I cannot rename this room (check **Manage Channels**).", ephemeral=True)
+        enabled, new_name = _toggle_room_nsfw_label(channel)
+        _room_event(cid, "🔞", f"{user.mention} turned 18+ Mode {'on' if enabled else 'off'}")
+        return await interaction.followup.send(
+            f"🔞 **18+** {'label added' if enabled else 'label removed'} — room name: **{new_name}**", ephemeral=True
+        )
+    if action == "autolock":
+        if cid in room_auto_lock:
+            room_auto_lock.discard(cid)
+            _room_event(cid, "🔐", f"{user.mention} turned Auto-Lock off")
+            return await _tv_reply(interaction, "Auto-Lock is off.")
+        room_auto_lock.add(cid)
+        _room_event(cid, "🔐", f"{user.mention} turned Auto-Lock on")
+        return await _tv_reply(
+            interaction,
+            "🔐 Auto-Lock is on: when you leave the room it locks, and it opens again when you come back.",
+        )
+    if action == "antiraid":
+        if cid in room_anti_raid:
+            room_anti_raid.pop(cid, None)
+            _room_event(cid, "🛡️", f"{user.mention} turned Anti-Raid off")
+            return await _tv_reply(interaction, "Anti-Raid is off.")
+        return await interaction.response.send_modal(AntiRaidModal(channel))
+
+
+async def _tv_claim(interaction, channel):
+    user = interaction.user
+    cid = channel.id
+    owner_id = owners.get(cid)
+    if owner_id == user.id:
+        return await _tv_reply(interaction, "You already own this room.")
+    if not (user.voice and user.voice.channel and user.voice.channel.id == cid):
+        return await _tv_reply(interaction, "Join the room first, then press **Claim**.")
+    owner = channel.guild.get_member(owner_id) if owner_id else None
+    if owner and owner.voice and owner.voice.channel and owner.voice.channel.id == cid:
+        return await _tv_reply(interaction, f"{owner.mention} is still in the room — only an empty owner seat can be claimed.")
+    await interaction.response.defer(ephemeral=True)
+    await _transfer_room_ownership(channel, user, former_owner_id=owner_id, transfer_reason="claim")
+    await interaction.followup.send("👑 You now own this room.", ephemeral=True)
+
+
+class _ChoiceSelect(discord.ui.Select):
+    def __init__(self, placeholder, options, on_pick):
+        super().__init__(placeholder=placeholder, min_values=1, max_values=1, options=options)
+        self.on_pick = on_pick
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.on_pick(interaction, self.values[0])
+
+
+def _choice_view(placeholder, options, on_pick) -> discord.ui.View:
+    view = discord.ui.View(timeout=120)
+    view.add_item(_ChoiceSelect(placeholder, options, on_pick))
+    return view
+
+
+def _owner_still(interaction, channel) -> bool:
+    return interaction.user.id == owners.get(channel.id) and interaction.guild.get_channel(channel.id) is not None
+
+
+async def _tv_menu_region(interaction, channel):
+    current = getattr(channel.rtc_region, "value", channel.rtc_region)
+
+    async def pick(inter, value):
+        if not _owner_still(inter, channel):
+            return await inter.response.send_message("Only the room owner can change this.", ephemeral=True)
+        region = None if value == "auto" else value
+        await channel.edit(rtc_region=region, reason=f"Region set by room owner {inter.user}")
+        label = REGION_LABELS.get(region, value)
+        _room_event(channel.id, "🌍", f"{inter.user.mention} set the region to **{label}**")
+        await inter.response.edit_message(content=f"🌍 Region set to **{label}**.", view=None)
+
+    options = [
+        discord.SelectOption(label=label, value=key or "auto", default=(key == current))
+        for key, label in REGION_LABELS.items()
+    ]
+    await interaction.response.send_message(
+        "Pick the voice server location:", view=_choice_view("Region...", options, pick), ephemeral=True
+    )
+
+
+async def _tv_menu_bitrate(interaction, channel):
+    max_kbps = int(channel.guild.bitrate_limit // 1000)
+    current = channel.bitrate // 1000
+
+    async def pick(inter, value):
+        if not _owner_still(inter, channel):
+            return await inter.response.send_message("Only the room owner can change this.", ephemeral=True)
+        await channel.edit(bitrate=int(value) * 1000, reason=f"Bitrate set by room owner {inter.user}")
+        _room_event(channel.id, "🎚️", f"{inter.user.mention} set the bitrate to **{value} kbps**")
+        await inter.response.edit_message(content=f"🎚️ Bitrate set to **{value} kbps**.", view=None)
+
+    options = [
+        discord.SelectOption(label=f"{kbps} kbps", value=str(kbps), default=(kbps == current))
+        for kbps in BITRATE_CHOICES_KBPS
+        if kbps <= max_kbps
+    ]
+    await interaction.response.send_message(
+        f"Pick the audio quality (this server allows up to **{max_kbps} kbps**):",
+        view=_choice_view("Bitrate...", options, pick),
+        ephemeral=True,
+    )
+
+
+async def _tv_menu_activity(interaction, channel):
+    entries = room_activity.get(channel.id, [])
+    lines = [f"<t:{int(ts)}:t> {text}" for ts, text in reversed(entries)]
+    text = "\n".join(lines) or "Nothing happened yet."
+    while len(text) > 1900:
+        lines.pop()
+        text = "\n".join(lines) + "\n…"
+    await _tv_reply(interaction, f"### 📜 Activity log — {_room_display_name(channel)}\n{text}")
+
+
+async def _tv_menu_permissions(interaction, channel):
+    cid = channel.id
+    trusted = room_trusted.get(cid) or set()
+    blocked = room_blocked.get(cid) or set()
+    days = room_anti_raid.get(cid)
+    raid = "Off" if days is None else (f"On (accounts under {days} days)" if days else "On (join floods)")
+    text = (
+        f"### 🔑 Permissions — {_room_display_name(channel)}\n"
+        f"**👑 Owner:** <@{owners.get(cid)}>\n"
+        f"**🔒 Privacy:** {'Locked' if cid in locked_rooms else 'Open'} · "
+        f"**👁️ Visibility:** {'Hidden' if cid in room_hidden else 'Visible'} · "
+        f"**🎙️ Voice:** {'Only the owner can speak' if cid in room_muted else 'Everyone can speak'}\n"
+        f"**🤝 Trusted (can join when locked):** {', '.join(f'<@{m}>' for m in sorted(trusted)) or 'Nobody'}\n"
+        f"**⛔ Blocked (never allowed in):** {', '.join(f'<@{m}>' for m in sorted(blocked)) or 'Nobody'}\n"
+        f"**🔐 Auto-Lock:** {'On' if cid in room_auto_lock else 'Off'} · **🛡️ Anti-Raid:** {raid}\n"
+        f"**👥 Limit:** {channel.user_limit or 'None'} · **🛡️ Staff** can always join."
+    )
+    await _tv_reply(interaction, text)
+
+
+def _room_time_totals(channel_id: int) -> dict[int, float]:
+    totals = dict(room_time_spent.get(channel_id, {}))
+    now = time.time()
+    for member_id, started in room_join_started.get(channel_id, {}).items():
+        totals[member_id] = totals.get(member_id, 0.0) + now - started
+    return totals
+
+
+async def _tv_menu_usertime(interaction, channel):
+    totals = sorted(_room_time_totals(channel.id).items(), key=lambda kv: kv[1], reverse=True)[:20]
+    here = {m.id for m in channel.members}
+    lines = [
+        f"`{i}.` <@{mid}> — **{_format_seconds(sec)}**{' 🟢' if mid in here else ''}"
+        for i, (mid, sec) in enumerate(totals, start=1)
+    ]
+    await _tv_reply(
+        interaction,
+        f"### 📊 User activity — {_room_display_name(channel)}\n"
+        + ("\n".join(lines) if lines else "Nobody yet.")
+        + "\n-# 🟢 = in the room now",
+    )
+
+
+async def _tv_menu_clone(interaction, channel):
+    await interaction.response.defer(ephemeral=True)
+    owner = interaction.user
+    cid = channel.id
+    new = await channel.clone(reason=f"Room cloned by its owner {owner}")
+    region = getattr(channel.rtc_region, "value", channel.rtc_region)
+    try:
+        await new.edit(rtc_region=region, bitrate=channel.bitrate, user_limit=channel.user_limit)
+    except discord.HTTPException:
+        pass
+    nid = new.id
+    kind = room_kinds.get(cid, "lounge")
+    owners[nid] = owner.id
+    room_kinds[nid] = kind
+    room_nsfw_enabled[nid] = room_nsfw_enabled.get(cid, False)
+    if room_emojis.get(cid):
+        room_emojis[nid] = room_emojis[cid]
+        _save_voice_emoji_state()
+    room_trusted[nid] = set(room_trusted.get(cid, set()))
+    room_blocked[nid] = set(room_blocked.get(cid, set()))
+    for flags in (locked_rooms, room_hidden, room_muted, room_auto_lock):
+        if cid in flags:
+            flags.add(nid)
+    if cid in room_anti_raid:
+        room_anti_raid[nid] = room_anti_raid[cid]
+    if kind == "lounge":
+        asyncio.create_task(_set_room_status(new, locked=nid in locked_rooms))
+    _room_event(nid, "📑", f"{owner.mention} cloned **{_room_display_name(channel)}**", refresh=False)
+    moved = False
+    if owner.voice and owner.voice.channel and owner.voice.channel.id == cid:
+        try:
+            await owner.move_to(new, reason="Moved to the cloned room")
+            moved = True
+        except discord.HTTPException:
+            pass
+    await _send_room_control_panel(new, owner, kind=kind)
+    _room_event(cid, "📑", f"{owner.mention} cloned the room to {new.mention}")
+    await interaction.followup.send(
+        f"📑 Done — your new room is {new.mention}" + (" and you were moved there." if moved else "."),
+        ephemeral=True,
+    )
+
+
+def _default_room_name(channel, owner) -> str | None:
+    kind = room_kinds.get(channel.id, "lounge")
+    base = _member_base_name(owner)
+    if kind == "lounge":
+        return format_lounge_room_name(base, room_emojis.get(channel.id))
+    for config in JOIN_TO_CREATE_CHANNELS.values():
+        if config["kind"] == kind:
+            return config["name"].format(member=base)[:100]
+    return None
+
+
+async def _tv_menu_reset(interaction, channel):
+    await interaction.response.defer(ephemeral=True)
+    guild = channel.guild
+    owner = interaction.user
+    cid = channel.id
+    keep = {owner.id, guild.me.id}
+    for target in list(channel.overwrites):
+        if isinstance(target, discord.Member) and target.id not in keep:
+            await channel.set_permissions(target, overwrite=None, reason="Room reset by its owner")
+    room_trusted.pop(cid, None)
+    room_blocked.pop(cid, None)
+    room_auto_lock.discard(cid)
+    room_auto_locked.discard(cid)
+    room_anti_raid.pop(cid, None)
+    if cid in room_muted:
+        await _set_room_muted(channel, False)
+    room_hidden.discard(cid)
+    await _set_room_locked(channel, locked=False)
+    await channel.edit(user_limit=0, bitrate=64000, rtc_region=None, reason="Room reset by its owner")
+    room_nsfw_enabled[cid] = False
+    default_name = _default_room_name(channel, owner)
+    if default_name and default_name != channel.name:
+        _room_name_pending[cid] = default_name
+        _schedule_room_name_sync(cid)
+    _room_event(cid, "🔄", f"{owner.mention} reset the room")
+    await interaction.followup.send(
+        "🔄 Room reset: open, visible, no limit, 64 kbps, auto region, nobody trusted or blocked"
+        + (f", name back to **{default_name}**." if default_name else "."),
+        ephemeral=True,
+    )
+
+
+async def _tv_menu_mute(interaction, channel):
+    muted = channel.id not in room_muted
+    await interaction.response.defer(ephemeral=True)
+    await _set_room_muted(channel, muted)
+    _room_event(channel.id, "🔇" if muted else "🔊", f"{interaction.user.mention} {'muted' if muted else 'unmuted'} the room")
+    await interaction.followup.send(
+        "🔇 Room muted — only you can speak." if muted else "🔊 Room unmuted — everyone can speak again.",
+        ephemeral=True,
+    )
+
+
+async def _tv_menu_invite(interaction, channel):
+    invite = await channel.create_invite(max_age=3600, unique=True, reason=f"Invite by room owner {interaction.user}")
+    _room_event(channel.id, "🔗", f"{interaction.user.mention} created an invite link")
+    await _tv_reply(interaction, f"🔗 Invite for one hour: {invite.url}")
+
+
+def _room_text_channel(channel):
+    tid = room_text_channels.get(channel.id)
+    text = channel.guild.get_channel(tid) if tid else None
+    if tid and text is None:
+        room_text_channels.pop(channel.id, None)
+    return text
+
+
+TEXT_MEMBER_OVERWRITE = dict(view_channel=True, send_messages=True, read_message_history=True)
+
+
+async def _tv_menu_textcreate(interaction, channel):
+    existing = _room_text_channel(channel)
+    if existing:
+        return await _tv_reply(interaction, f"This room already has a text channel: {existing.mention}")
+    await interaction.response.defer(ephemeral=True)
+    guild = channel.guild
+    allowed = discord.PermissionOverwrite(**TEXT_MEMBER_OVERWRITE)
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True, manage_channels=True, manage_messages=True
+        ),
+    }
+    for role in _get_staff_roles(guild):
+        overwrites[role] = allowed
+    for member_id in {*(m.id for m in _room_humans(channel)), *(room_trusted.get(channel.id) or ()), owners.get(channel.id)}:
+        member = guild.get_member(member_id or 0)
+        if member:
+            overwrites[member] = allowed
+    name = re.sub(r"[^a-z0-9\-]+", "-", _room_display_name(channel).lower()).strip("-") or "room"
+    text = await guild.create_text_channel(
+        name=f"{name}-chat"[:90],
+        category=channel.category,
+        overwrites=overwrites,
+        topic=f"Private chat of the voice room {channel.name}",
+        reason=f"Text channel for the room of {interaction.user}",
+    )
+    room_text_channels[channel.id] = text.id
+    _room_event(channel.id, "💬", f"{interaction.user.mention} created {text.mention}")
+    await interaction.followup.send(
+        f"💬 Created {text.mention} — members of the room see it while they are inside.", ephemeral=True
+    )
+
+
+async def _tv_menu_textdelete(interaction, channel):
+    text = _room_text_channel(channel)
+    if text is None:
+        return await _tv_reply(interaction, "This room has no text channel.")
+    await interaction.response.defer(ephemeral=True)
+    room_text_channels.pop(channel.id, None)
+    await text.delete(reason=f"Deleted by room owner {interaction.user}")
+    _room_event(channel.id, "🗑️", f"{interaction.user.mention} deleted the room's text channel")
+    await interaction.followup.send("🗑️ Text channel deleted.", ephemeral=True)
+
+
+class DeleteRoomConfirmView(discord.ui.View):
+    def __init__(self, channel):
+        super().__init__(timeout=30)
+        self.channel = channel
+
+    @discord.ui.button(label="Yes, delete the room", style=discord.ButtonStyle.danger, emoji="⛔")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _owner_still(interaction, self.channel):
+            return await interaction.response.send_message("Only the room owner can delete it.", ephemeral=True)
+        await interaction.response.edit_message(content="⛔ Deleting the room…", view=None)
+        await _delete_temp_voice_channel(self.channel, reason=f"Deleted by its owner {interaction.user}")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Cancelled — the room stays.", view=None)
+
+
+async def _tv_menu_delete(interaction, channel):
+    await interaction.response.send_message(
+        f"Delete **{channel.name}**? Everyone inside is disconnected. This cannot be undone.",
+        view=DeleteRoomConfirmView(channel),
+        ephemeral=True,
+    )
+
+
+_TV_HANDLERS = {
+    "lock": lambda i, c: _tv_lock(i, c, True),
+    "unlock": lambda i, c: _tv_lock(i, c, False),
+    **{
+        name: (lambda n: (lambda i, c: _tv_simple(i, c, n)))(name)
+        for name in ("limit", "rename", "access", "block", "kick", "transfer", "hide", "clear", "nsfw",
+                     "autolock", "antiraid")
+    },
+    "menu_region": _tv_menu_region,
+    "menu_bitrate": _tv_menu_bitrate,
+    "menu_activity": _tv_menu_activity,
+    "menu_permissions": _tv_menu_permissions,
+    "menu_usertime": _tv_menu_usertime,
+    "menu_clone": _tv_menu_clone,
+    "menu_reset": _tv_menu_reset,
+    "menu_mute": _tv_menu_mute,
+    "menu_invite": _tv_menu_invite,
+    "menu_textcreate": _tv_menu_textcreate,
+    "menu_textdelete": _tv_menu_textdelete,
+    "menu_delete": _tv_menu_delete,
+}
+
+
+# ---------- joins / leaves ----------
+async def _tv_on_join(member, channel) -> None:
+    cid = channel.id
+    now = time.time()
+    owner_id = owners.get(cid)
+    is_owner = member.id == owner_id
+    if not is_owner and not _is_room_staff(member) and member.id not in room_trusted.get(cid, set()):
+        days = room_anti_raid.get(cid)
+        if days is not None:
+            age_days = (discord.utils.utcnow() - member.created_at).total_seconds() / 86400
+            if days and age_days < days:
+                try:
+                    await member.move_to(None, reason=f"Anti-Raid: account younger than {days} days")
+                    age = int(age_days)
+                    _room_event(cid, "🛡️", f"Anti-Raid removed {member.mention} (account {age} day{'s' if age != 1 else ''} old)")
+                    return
+                except discord.HTTPException:
+                    pass
+            burst = [t for t in _room_join_burst.get(cid, []) if now - t < ANTI_RAID_FLOOD_WINDOW] + [now]
+            _room_join_burst[cid] = burst
+            if len(burst) >= ANTI_RAID_FLOOD_JOINS and cid not in locked_rooms:
+                try:
+                    await _set_room_locked(channel, locked=True)
+                    _room_event(cid, "🛡️", "Anti-Raid locked the room (join flood)")
+                except discord.HTTPException:
+                    pass
+
+    came_back = member.id in room_time_spent.get(cid, {})
+    room_join_started.setdefault(cid, {})[member.id] = now
+    text = _room_text_channel(channel)
+    if text is not None and not is_owner:
+        try:
+            await text.set_permissions(member, **TEXT_MEMBER_OVERWRITE)
+        except discord.HTTPException:
+            pass
+    if is_owner:
+        if cid in room_auto_locked:
+            room_auto_locked.discard(cid)
+            try:
+                await _set_room_locked(channel, locked=False)
+                _room_event(cid, "🔐", "Auto-Lock opened the room — the owner is back", refresh=False)
+            except discord.HTTPException:
+                pass
+        if came_back:
+            _room_event(cid, "📥", f"{member.mention} (owner) came back")
+        else:
+            _schedule_panel_refresh(cid)
+    else:
+        _room_event(cid, "📥", f"{member.mention} joined")
+
+
+async def _tv_on_leave(member, channel) -> None:
+    cid = channel.id
+    started = room_join_started.get(cid, {}).pop(member.id, None)
+    spent = room_time_spent.setdefault(cid, {})
+    spent[member.id] = spent.get(member.id, 0.0) + (time.time() - started if started else 0.0)
+    if not _room_humans(channel):
+        return  # empty: the room is deleted right after
+    is_owner = member.id == owners.get(cid)
+    text = _room_text_channel(channel)
+    if text is not None and not is_owner and member.id not in room_trusted.get(cid, set()):
+        try:
+            await text.set_permissions(member, overwrite=None)
+        except discord.HTTPException:
+            pass
+    if is_owner and cid in room_auto_lock and cid not in locked_rooms:
+        try:
+            await _set_room_locked(channel, locked=True)
+            room_auto_locked.add(cid)
+            _room_event(cid, "🔐", "Auto-Lock locked the room — the owner is away", refresh=False)
+        except discord.HTTPException:
+            pass
+    _room_event(cid, "📤", f"{member.mention} left")
+
+
+async def _tv_voice_update(member, before, after) -> None:
+    if member.bot:
+        return
+    left = before.channel if before.channel and (not after.channel or after.channel.id != before.channel.id) else None
+    joined = after.channel if after.channel and (not before.channel or before.channel.id != after.channel.id) else None
+    if left is not None and _is_tracked_temp_room(left.id):
+        await _tv_on_leave(member, left)
+    if joined is not None and _is_tracked_temp_room(joined.id):
+        await _tv_on_join(member, joined)
+
+
+def _clear_voice_panel_state(channel_id: int) -> None:
+    for store in (room_panel_messages, room_blocked, room_anti_raid, room_activity, room_time_spent,
+                  room_join_started, _room_join_burst, _panel_banner_keys):
+        store.pop(channel_id, None)
+    for flags in (room_hidden, room_muted, room_auto_lock, room_auto_locked, _panel_refresh_dirty):
+        flags.discard(channel_id)
+    task = _panel_refresh_tasks.pop(channel_id, None)
+    if task is not None and not task.done() and task is not asyncio.current_task():
+        task.cancel()
 
 
 # Staff who have DMs closed: every DM to them is a 403, and Discord / Cloudflare count
@@ -2196,6 +3297,7 @@ class KickSelect(discord.ui.Select):
                 ephemeral=True,
             )
 
+        _room_event(self.channel.id, "👢", f"{interaction.user.mention} kicked {target.mention}")
         await interaction.response.send_message(
             f"Disconnected **{target.display_name}** from the room.",
             ephemeral=True,
@@ -2265,6 +3367,10 @@ class TrustedSelect(discord.ui.UserSelect):
             except discord.HTTPException as exc:
                 failed.append(f"{member.mention} ({exc.text or exc.status})")
 
+        if added:
+            _room_event(channel.id, "🤝", f"{interaction.user.mention} trusted {', '.join(added)}")
+        if removed:
+            _room_event(channel.id, "🤝", f"{interaction.user.mention} untrusted {', '.join(removed)}")
         lines = []
         if added:
             lines.append("✅ Trusted (can join even when locked): " + ", ".join(added))
@@ -2317,6 +3423,7 @@ class RenameModal(discord.ui.Modal, title="Change Room Name"):
         except Exception as exc:
             print(f"Room rename failed for {fresh.id}: {exc}")
             return await interaction.followup.send(f"Could not rename the room: {exc}", ephemeral=True)
+        _room_event(fresh.id, "✏️", f"{interaction.user.mention} renamed the room to **{final_name}**")
         await interaction.followup.send(f"Room name set to: **{final_name}**", ephemeral=True)
 
 
@@ -2823,6 +3930,7 @@ def _is_tracked_temp_room(channel_id: int) -> bool:
 
 def _clear_temp_room_tracking(channel_id: int):
     _cancel_owner_transfer(channel_id)
+    _clear_voice_panel_state(channel_id)
     owners.pop(channel_id, None)
     room_kinds.pop(channel_id, None)
     room_nsfw_enabled.pop(channel_id, None)
@@ -2849,11 +3957,18 @@ def _infer_room_owner(channel: discord.VoiceChannel) -> discord.Member | None:
 
 async def _delete_temp_voice_channel(channel: discord.VoiceChannel, *, reason: str):
     channel_id = channel.id
+    text_id = room_text_channels.pop(channel_id, None)
     _clear_temp_room_tracking(channel_id)
     try:
         await channel.delete(reason=reason)
     except discord.HTTPException as exc:
         print(f"Failed to delete temp room {channel.name}: {exc.text}")
+    text_channel = channel.guild.get_channel(text_id) if text_id else None
+    if text_channel is not None:
+        try:
+            await text_channel.delete(reason="Its voice room was deleted")
+        except discord.HTTPException as exc:
+            print(f"Failed to delete the text channel of room {channel.name}: {exc.text}")
 
 
 async def _purge_empty_temp_rooms(guild, *, reason: str = "Empty temp voice room cleanup"):
@@ -2931,6 +4046,7 @@ async def _cleanup_and_register_temp_rooms(guild):
                 owners[voice_channel.id] = owner.id
             room_kinds[voice_channel.id] = kind
             room_nsfw_enabled[voice_channel.id] = voice_channel.name.startswith(NSFW_ROOM_NAME_PREFIX)
+            room_join_started[voice_channel.id] = {m.id: time.time() for m in voice_channel.members if not m.bot}
             # The panel buttons only work while their view is registered with the bot. That happens
             # when a room is created, so after every restart/redeploy the panels of rooms that already
             # exist were dead ("This interaction failed") — register them again.
@@ -3787,6 +4903,7 @@ async def on_ready():
         except Exception as e:
             print(f"Temp room startup cleanup failed for {guild.name}: {e}")
 
+    bot.add_dynamic_items(TempVoiceButton, TempVoiceMenu)
     bot.add_view(GameRolePickerView())
     bot.add_view(StatusRolePickerView())
     bot.add_view(AgeRolePickerView())
@@ -6317,6 +7434,11 @@ async def on_voice_state_update(member, before, after):
         and len(before.channel.members) > 0
     ):
         _schedule_owner_transfer(before.channel, member.id)
+
+    try:
+        await _tv_voice_update(member, before, after)
+    except Exception as exc:
+        print(f"Voice panel join/leave handling failed for {member}: {exc}")
 
     if (
         before.channel
