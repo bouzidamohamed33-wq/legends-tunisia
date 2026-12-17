@@ -4990,6 +4990,7 @@ async def _post_punishment_card(
     preview: bool = False,
     punisher: discord.abc.User | None = None,
     finish_command: bool = True,
+    skip_dm: bool = False,
 ):
     moderator = punisher or ctx.author
     try:
@@ -5017,6 +5018,8 @@ async def _post_punishment_card(
         return False
 
     dm_recipient = ctx.author if preview else target
+    if skip_dm:
+        dm_recipient = None  # already DMed (bans: before the ban, see _send_ban_dm)
     dm_lines = [
         f"⚠️ **Punishment — {label}**",
         f"**Server:** {ctx.guild.name}",
@@ -5050,6 +5053,42 @@ async def _post_punishment_card(
     if finish_command:
         await _finish_staff_command(ctx, True, log_channel)
     return True
+
+
+async def _send_ban_dm(guild: discord.Guild, member: discord.Member, moderator, reason: str):
+    """DM the ban card BEFORE banning: once banned, Discord no longer lets the bot DM them.
+
+    Returns the DM message (so it can be deleted if the ban then fails), or None.
+    """
+    if member.bot:
+        return None
+    try:
+        buffer = await build_punishment_card(member, moderator, reason, "ban")
+        lines = [
+            f"⚠️ **Punishment — {PUNISHMENT_LABELS['ban']}**",
+            f"**Server:** {guild.name}",
+            f"**Reason:** {reason}",
+            "**Duration:** Permanent",
+        ]
+        return await asyncio.wait_for(
+            member.send("\n".join(lines), file=discord.File(buffer, filename="punishment.png")),
+            timeout=8,
+        )
+    except discord.Forbidden:
+        print(f"Ban DM blocked for {member.id} (DMs closed)")
+    except Exception as exc:
+        print(f"Ban DM failed for {member.id}: {exc}")
+    return None
+
+
+async def _undo_ban_dm(dm_message) -> None:
+    """The ban failed after the DM went out: remove the DM so it doesn't lie."""
+    if dm_message is None:
+        return
+    try:
+        await dm_message.delete()
+    except discord.HTTPException:
+        pass
 
 
 def _punishment_staff_check():
@@ -5199,6 +5238,7 @@ async def _auto_ban_trap_channel(message: discord.Message) -> bool:
 
     banned = False
     if not already_handled:
+        dm_message = await _send_ban_dm(guild, member, guild.me, AUTO_BAN_REASON)
         try:
             await guild.ban(member, reason=AUTO_BAN_REASON, delete_message_seconds=0)
             banned = True
@@ -5206,6 +5246,8 @@ async def _auto_ban_trap_channel(message: discord.Message) -> bool:
             print(f"Auto-ban: cannot ban {member} ({member.id}) — role above the bot or missing Ban Members.")
         except discord.HTTPException as exc:
             print(f"Auto-ban failed for {member.id}: {exc.text}")
+        if not banned:
+            await _undo_ban_dm(dm_message)
 
     try:
         await message.delete()
@@ -5218,7 +5260,7 @@ async def _auto_ban_trap_channel(message: discord.Message) -> bool:
 
     if banned:
         try:
-            await _post_punishment_card(_AutoBanCtx(guild), "ban", member, AUTO_BAN_REASON)
+            await _post_punishment_card(_AutoBanCtx(guild), "ban", member, AUTO_BAN_REASON, skip_dm=True)
         except Exception as exc:
             print(f"Auto-ban punishment card failed for {member.id}: {exc}")
     return True
@@ -5247,14 +5289,17 @@ class PanelBanModal(discord.ui.Modal, title="Ban Member"):
             return await interaction.followup.send("I need **Ban Members** permission.", ephemeral=True)
 
         reason = self.reason_input.value or "No reason provided"
+        dm_message = await _send_ban_dm(interaction.guild, member, moderator, reason)
         try:
             await member.ban(reason=f"{moderator}: {reason}", delete_message_seconds=0)
         except discord.Forbidden:
+            await _undo_ban_dm(dm_message)
             return await interaction.followup.send("I cannot ban this member.", ephemeral=True)
         except discord.HTTPException as exc:
+            await _undo_ban_dm(dm_message)
             return await interaction.followup.send(f"Ban failed: {exc.text}", ephemeral=True)
 
-        ok = await _post_punishment_card(_PanelCtx(interaction), "ban", member, reason)
+        ok = await _post_punishment_card(_PanelCtx(interaction), "ban", member, reason, skip_dm=True)
         if ok:
             await interaction.followup.send(f"✅ Ban applied to {member.mention}.", ephemeral=True)
 
