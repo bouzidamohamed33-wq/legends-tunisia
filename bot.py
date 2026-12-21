@@ -25,6 +25,30 @@ from level_up_gif import build_level_up_gif
 from rank_gif import build_rank_gif
 from voice_panel_gif import build_voice_panel_gif
 
+import gc
+
+# Each animated GIF (level-up, rank, voice panel) peaks at ~240 MB while rendering.
+# Two or more at once went over Render Free's 512 MB and the instance was killed
+# (restart -> full startup -> Discord rate limits). Render them one at a time:
+# the others simply wait their turn, nothing is skipped.
+_GIF_RENDER_SLOTS = asyncio.Semaphore(max(1, int(os.getenv("GIF_RENDER_CONCURRENCY", "1"))))
+
+
+def _one_gif_at_a_time(build):
+    async def wrapper(*args, **kwargs):
+        async with _GIF_RENDER_SLOTS:
+            try:
+                return await build(*args, **kwargs)
+            finally:
+                gc.collect()
+
+    return wrapper
+
+
+build_level_up_gif = _one_gif_at_a_time(build_level_up_gif)
+build_rank_gif = _one_gif_at_a_time(build_rank_gif)
+build_voice_panel_gif = _one_gif_at_a_time(build_voice_panel_gif)
+
 load_dotenv()
 
 
@@ -7816,6 +7840,13 @@ def _handle_login_rate_limit(exc: discord.HTTPException) -> None:
 
 
 if __name__ == "__main__":
+    # glibc gives every thread its own memory arena and keeps freed memory in it, so the
+    # GIF render threads made memory only grow. 2 arenas lets it go back after each render.
+    # Must be set before the process starts: set it once and restart ourselves.
+    if sys.platform.startswith("linux") and not os.environ.get("MALLOC_ARENA_MAX"):
+        os.environ["MALLOC_ARENA_MAX"] = "2"
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
     _validate_token()
 
     if os.environ.get("PORT"):
