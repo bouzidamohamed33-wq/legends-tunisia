@@ -148,7 +148,7 @@ VOICE_LEVEL_SKIP_CHANNEL_IDS = frozenset({
 })
 BOT_CHAT_CHANNEL_ID = int(os.getenv("BOT_CHAT_CHANNEL_ID", "1518023858765168771"))
 BOT_CHAT_MESSAGE = os.getenv("BOT_CHAT_MESSAGE", "")
-BOT_BUILD_ID = "2026-12-13-rate-limit-safe-2"
+BOT_BUILD_ID = "2026-12-22-global-block-guard"
 
 LEVEL_LOG_CHANNEL_ID = 1517921554510385242
 LEVEL_MINUTES_BASE = 5           # levels 1..LEVEL_EASY_CAP: level N costs 5*N min
@@ -257,6 +257,130 @@ _welcome_post_count = 0
 _welcome_post_bucket = 0
 
 
+# ---------------------------------------------------------------------------
+# Global block circuit breaker.
+# When Discord / Cloudflare blocks the whole bot ("exceeding global rate limits",
+# error code 0), EVERY request sent during the block counts as another invalid
+# request and keeps the ban going. So while blocked, nothing leaves the bot:
+# requests fail locally with a 429 right away. When the wait is over, exactly one
+# request is let through as a probe; if it works, everything resumes.
+# Join-to-create rooms asked for during a block are queued and created as soon as
+# the block lifts (see _retry_join_to_create_when_unblocked).
+# ---------------------------------------------------------------------------
+DISCORD_BLOCK_MIN_SECONDS = max(30.0, float(os.getenv("DISCORD_BLOCK_MIN_SECONDS", "60")))
+DISCORD_BLOCK_MAX_SECONDS = max(
+    DISCORD_BLOCK_MIN_SECONDS, float(os.getenv("DISCORD_BLOCK_MAX_SECONDS", "600"))
+)
+_discord_block_until = 0.0  # time.monotonic() deadline; 0 = not blocked
+_discord_block_wait = 0.0  # current back-off, doubles while the block lasts
+_discord_probe_in_flight = False
+_discord_blocked_skips = 0
+
+
+class _FakeBlockedResponse:
+    status = 429
+    reason = "Blocked locally (Discord global block)"
+    headers: dict = {}
+
+
+class DiscordBlockedLocally(discord.HTTPException):
+    """Raised instead of sending a request while Discord has the bot globally blocked."""
+
+    def __init__(self, remaining: float):
+        super().__init__(_FakeBlockedResponse(), "global block active, request not sent")
+        self.retry_after = max(1.0, remaining)
+
+
+def _discord_block_remaining() -> float:
+    if not _discord_block_until:
+        return 0.0
+    return max(0.0, _discord_block_until - time.monotonic())
+
+
+def discord_api_blocked() -> bool:
+    """True while a global block is active or its probe has not come back yet."""
+    return bool(_discord_block_until) and (
+        _discord_block_remaining() > 0 or _discord_probe_in_flight
+    )
+
+
+def _is_global_block(exc: discord.HTTPException) -> bool:
+    if exc.status != 429 or isinstance(exc, DiscordBlockedLocally):
+        return False
+    text = str(getattr(exc, "text", "") or "").lower()
+    code = getattr(exc, "code", None)
+    return "global rate limit" in text or "cloudflare" in text or "1015" in text or code == 0
+
+
+def _retry_after_header(exc: discord.HTTPException) -> float:
+    try:
+        return float(exc.response.headers.get("Retry-After") or 0)
+    except Exception:
+        return 0.0
+
+
+def _install_global_block_guard(client: commands.Bot) -> None:
+    http = client.http
+    original_request = http.request
+
+    async def guarded_request(route, **kwargs):
+        global _discord_block_until, _discord_block_wait, _discord_probe_in_flight
+        global _discord_blocked_skips
+        is_probe = False
+        if _discord_block_until:
+            remaining = _discord_block_remaining()
+            if remaining > 0 or _discord_probe_in_flight:
+                _discord_blocked_skips += 1
+                raise DiscordBlockedLocally(remaining or 5.0)
+            _discord_probe_in_flight = True
+            is_probe = True
+        try:
+            result = await original_request(route, **kwargs)
+        except discord.HTTPException as exc:
+            if _is_global_block(exc):
+                if _discord_block_wait:
+                    _discord_block_wait = min(_discord_block_wait * 2, DISCORD_BLOCK_MAX_SECONDS)
+                else:
+                    _discord_block_wait = DISCORD_BLOCK_MIN_SECONDS
+                wait = max(_discord_block_wait, _retry_after_header(exc))
+                _discord_block_until = time.monotonic() + wait
+                print(
+                    f"Discord GLOBAL block detected ({route.method} {route.path}). "
+                    f"Pausing all requests for {wait:.0f}s (join-to-create is queued)."
+                )
+            elif is_probe:
+                _end_global_block()  # API answered (even with an error): not blocked anymore
+            raise
+        finally:
+            if is_probe:
+                _discord_probe_in_flight = False
+        if is_probe:
+            _end_global_block()
+        return result
+
+    http.request = guarded_request
+
+
+def _end_global_block() -> None:
+    global _discord_block_until, _discord_block_wait, _discord_blocked_skips
+    if not _discord_block_until:
+        return
+    print(
+        f"Discord global block lifted — resuming ({_discord_blocked_skips} requests were held back)."
+    )
+    _discord_block_until = 0.0
+    _discord_block_wait = 0.0
+    _discord_blocked_skips = 0
+    try:
+        if bot.is_ready():
+            asyncio.get_running_loop().create_task(_resync_voice_nick_emojis_after_block())
+    except RuntimeError:
+        pass
+
+
+_install_global_block_guard(bot)
+
+
 async def _await_rate_limit(exc: discord.HTTPException, *, label: str) -> None:
     wait = float(getattr(exc, "retry_after", 5) or 5) + 0.5
     print(f"{label}: rate limited, waiting {wait:.1f}s")
@@ -294,6 +418,9 @@ async def _api_call_with_retry(coro_factory, *, label: str, attempts: int = 3):
             return await coro_factory()
         except discord.HTTPException as exc:
             last_exc = exc
+            # Global block: waiting and retrying would only extend it — give up now.
+            if isinstance(exc, DiscordBlockedLocally) or _is_global_block(exc):
+                raise
             if exc.status == 429 and attempt < attempts - 1:
                 await _await_rate_limit(exc, label=label)
                 continue
@@ -408,6 +535,8 @@ def _log_join_to_create_startup(guild: discord.Guild) -> None:
 
 
 async def _notify_join_create_failure(member: discord.Member, message: str) -> None:
+    if discord_api_blocked():
+        return  # the DM could not be sent anyway, and trying extends the block
     try:
         await _api_call_with_retry(
             lambda: member.send(
@@ -723,6 +852,8 @@ async def _update_voice_nick_for_state_change(member: discord.Member, before, af
     """Called on every voice state change: wear the room emoji inside a room, drop it outside."""
     if member.bot or before.channel == after.channel:
         return
+    if discord_api_blocked():
+        return  # fixed by _resync_voice_nick_emojis_after_block once Discord answers again
     # Look at where the member is RIGHT NOW, not at what this event says: events are handled
     # concurrently, and a newer one may already have moved them into a freshly created room
     # (otherwise the hub event could strip the emoji the new room just gave them).
@@ -749,9 +880,84 @@ async def _sync_voice_nick_emojis(guild: discord.Guild) -> None:
             await _remove_voice_nick_emoji(guild, member_id)
 
 
-async def _create_join_to_create_room(member, trigger_channel):
+JOIN_CREATE_RETRY_WINDOW_SECONDS = 1800  # keep trying for a member waiting in a hub this long
+_join_create_retry_tasks: dict[int, asyncio.Task] = {}
+
+
+def _queue_join_to_create_retry(member, trigger_channel, *, started: float | None = None) -> None:
+    existing = _join_create_retry_tasks.get(member.id)
+    if existing is not None and not existing.done():
+        return
+    started = started if started is not None else time.monotonic()
+    print(
+        f"Join-to-create queued for {member} in {trigger_channel.name}: Discord is rate limiting, "
+        f"room will be created as soon as it lifts (~{_discord_block_remaining():.0f}s)."
+    )
+    _join_create_retry_tasks[member.id] = asyncio.create_task(
+        _retry_join_to_create_when_unblocked(member.guild.id, member.id, trigger_channel.id, started)
+    )
+
+
+async def _retry_join_to_create_when_unblocked(
+    guild_id: int, member_id: int, trigger_channel_id: int, started: float
+) -> None:
+    """Create the room once Discord accepts requests again, if the member is still waiting."""
+    try:
+        while time.monotonic() - started < JOIN_CREATE_RETRY_WINDOW_SECONDS:
+            # Grows slowly with time waited, so a stubborn 429 is never hammered.
+            backoff = min(60.0, 3.0 + (time.monotonic() - started) / 10)
+            await asyncio.sleep(max(backoff, _discord_block_remaining() + 0.5))
+            if _discord_probe_in_flight:
+                continue
+            guild = bot.get_guild(guild_id)
+            member = guild.get_member(member_id) if guild else None
+            if member is None or member.voice is None or member.voice.channel is None:
+                return  # left voice: nothing to create
+            if member.voice.channel.id != trigger_channel_id:
+                return  # moved somewhere else (or already in a room)
+            if _discord_block_remaining() > 0:
+                continue
+            _join_create_retry_tasks.pop(member_id, None)
+            await _create_join_to_create_room(
+                member, member.voice.channel, _queued_since=started
+            )
+            return
+        print(f"Join-to-create retry for {member_id} gave up after {JOIN_CREATE_RETRY_WINDOW_SECONDS}s.")
+    except Exception as exc:
+        print(f"Join-to-create retry error for {member_id}: {exc}")
+    finally:
+        if _join_create_retry_tasks.get(member_id) is asyncio.current_task():
+            _join_create_retry_tasks.pop(member_id, None)
+
+
+async def _resync_voice_nick_emojis_after_block() -> None:
+    """After a global block: put room emojis on / take them off for changes missed meanwhile."""
+    try:
+        await asyncio.sleep(10)  # queued join-to-create rooms go first
+        for guild in bot.guilds:
+            await _sync_voice_nick_emojis(guild)  # emojis of people who left their room
+            for room_id, emoji in list(room_emojis.items()):
+                channel = guild.get_channel(room_id)
+                if not isinstance(channel, discord.VoiceChannel):
+                    continue
+                for member in list(channel.members):
+                    if discord_api_blocked():
+                        return  # blocked again: the next unblock runs this again
+                    if member.bot:
+                        continue
+                    await _apply_voice_nick_emoji(member, emoji)  # no-op when already right
+                    await asyncio.sleep(1.0)
+    except Exception as exc:
+        print(f"Voice emoji resync after block failed: {exc}")
+
+
+async def _create_join_to_create_room(member, trigger_channel, *, _queued_since: float | None = None):
     """Create a private sub-room when a member joins a join-to-create voice channel."""
     if member.bot or member.id in _join_create_in_progress:
+        return
+    if discord_api_blocked():
+        # Discord has the bot blocked right now: queue it instead of failing.
+        _queue_join_to_create_retry(member, trigger_channel, started=_queued_since)
         return
 
     config = JOIN_TO_CREATE_CHANNELS.get(trigger_channel.id)
@@ -783,6 +989,7 @@ async def _create_join_to_create_room(member, trigger_channel):
         return
 
     _join_create_in_progress.add(member.id)
+    new_channel = None
     try:
         # Take the real name FIRST (never the emoji-wrapped nickname), then wait until the old
         # room emoji is off their nickname before building the new room — so emojis can never
@@ -888,6 +1095,10 @@ async def _create_join_to_create_room(member, trigger_channel):
         )
     except discord.HTTPException as exc:
         print(f"Join-to-create HTTP error for {member} in {trigger_channel.name}: {exc.status} {exc.text}")
+        if exc.status == 429 and new_channel is None:
+            # Rate limited before the room existed: retry automatically, no failure DM.
+            _queue_join_to_create_retry(member, trigger_channel, started=_queued_since)
+            return
         await _notify_join_create_failure(
             member,
             f"Discord rejected the room creation (`HTTP {exc.status}`). Try again in a moment.",
@@ -4838,9 +5049,14 @@ async def on_ready():
 
     _startup_done = True
 
+    # A startup backup is posted only when the data did NOT just come from the Discord
+    # backup (it would be an identical copy: 1 upload + history scan + deletes for nothing,
+    # on every restart / Render wake-up).
     _load_warnings()
+    warnings_restored = False
     if WARNINGS_RESTORE_FROM_DISCORD:
-        if await _restore_warnings_from_discord():
+        warnings_restored = await _restore_warnings_from_discord()
+        if warnings_restored:
             print("Using Discord warnings backup as source of truth.")
         else:
             print("Using local warnings file (no Discord backup yet).")
@@ -4849,11 +5065,14 @@ async def on_ready():
             f"Using local warnings file only ({len(user_warnings)} records) — "
             "WARNINGS_RESTORE_FROM_DISCORD is off."
         )
-    await _post_warnings_backup(reason="startup")
+    if not warnings_restored:
+        await _post_warnings_backup(reason="startup")
 
     _load_levels_database()
+    levels_restored = False
     if LEVELS_RESTORE_FROM_DISCORD:
-        if await _restore_levels_from_discord():
+        levels_restored = await _restore_levels_from_discord()
+        if levels_restored:
             print("Using Discord levels backup as source of truth.")
         else:
             print("Using local levels file (no Discord backup yet).")
@@ -4862,7 +5081,8 @@ async def on_ready():
             f"Using local levels file only ({len(user_levels)} records) — "
             "LEVELS_RESTORE_FROM_DISCORD is off."
         )
-    await _post_levels_backup(reason="startup")
+    if not levels_restored:
+        await _post_levels_backup(reason="startup")
     milestones = _active_level_role_milestones()
     if milestones:
         print(
@@ -4951,6 +5171,8 @@ async def on_resumed():
 
 @tasks.loop(minutes=BOT_CHAT_KEEPALIVE_MINUTES)
 async def bot_chat_keepalive_task():
+    if discord_api_blocked():
+        return  # not urgent: next run in BOT_CHAT_KEEPALIVE_MINUTES
     for guild in bot.guilds:
         try:
             await _refresh_bot_chat_welcome_message(guild)
@@ -4960,6 +5182,8 @@ async def bot_chat_keepalive_task():
 
 @tasks.loop(minutes=EMPTY_ROOM_CLEANUP_MINUTES)
 async def empty_temp_rooms_cleanup_task():
+    if discord_api_blocked():
+        return  # empty rooms are cleaned on the next run
     for guild in bot.guilds:
         try:
             await _purge_empty_temp_rooms(
@@ -4978,6 +5202,19 @@ async def before_bot_chat_keepalive_task():
 @empty_temp_rooms_cleanup_task.before_loop
 async def before_empty_temp_rooms_cleanup_task():
     await bot.wait_until_ready()
+
+
+_pending_level_ups: dict[tuple[int, int], tuple[int, int]] = {}  # (guild, member) -> (old, new)
+
+
+async def _wait_until_discord_unblocked(max_seconds: float = 1800) -> bool:
+    """Sleep while a global block is active. True once requests can go out again."""
+    deadline = time.monotonic() + max_seconds
+    while discord_api_blocked():
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(max(5.0, min(60.0, _discord_block_remaining() + 1)))
+    return True
 
 
 @tasks.loop(minutes=1.0)
@@ -5005,8 +5242,31 @@ async def update_voice_levels_task():
     if changed:
         _save_levels_database()
 
+    # Level-ups are queued: while Discord has the bot blocked they wait here (role + card
+    # are given later) instead of being lost.
     for guild, member, old_level, new_level in level_ups:
+        key = (guild.id, member.id)
+        if key in _pending_level_ups:
+            _pending_level_ups[key] = (_pending_level_ups[key][0], new_level)
+        else:
+            _pending_level_ups[key] = (old_level, new_level)
+
+    if discord_api_blocked() or not _pending_level_ups:
+        return
+
+    for key in list(_pending_level_ups):
+        if discord_api_blocked():
+            break  # the rest waits for the next minute
+        old_level, new_level = _pending_level_ups.pop(key)
+        guild = bot.get_guild(key[0])
+        member = guild.get_member(key[1]) if guild else None
+        if member is None:
+            continue
         granted_roles = await _apply_level_role_rewards(member, old_level, new_level)
+        if discord_api_blocked():
+            # Blocked while giving the role: keep it queued so nothing is lost.
+            _pending_level_ups[key] = (old_level, new_level)
+            break
         role_note = ""
         if granted_roles:
             role_note = " | Roles: " + ", ".join(f"**{r.name}**" for r in granted_roles)
@@ -5039,6 +5299,9 @@ async def before_update_voice_levels_task():
 async def levels_backup_task():
     if not user_levels:
         return
+    if not await _wait_until_discord_unblocked():
+        print("Levels backup skipped this hour (Discord still blocking).")
+        return
     await _post_levels_backup(reason="hourly")
 
 
@@ -5052,6 +5315,9 @@ async def before_levels_backup_task():
 @tasks.loop(hours=WARNINGS_BACKUP_HOURS)
 async def warnings_backup_task():
     if not user_warnings:
+        return
+    if not await _wait_until_discord_unblocked():
+        print("Warnings backup skipped this hour (Discord still blocking).")
         return
     await _post_warnings_backup(reason="hourly")
 
