@@ -7819,6 +7819,11 @@ def _handle_login_rate_limit(exc: discord.HTTPException) -> None:
         wait = min(900 * (2 ** (attempt - 1)), 3600)
     else:
         wait = min(max(retry_after, 60), 600)
+    # Discord says exactly when the block ends (Retry-After header, recorded by the
+    # global block guard). Logging in before that only extends it: wait it out fully.
+    announced = _discord_block_remaining() or _retry_after_header(exc)
+    if announced:
+        wait = max(wait, announced + 15)
 
     if attempt >= max_attempts:
         raise SystemExit(
