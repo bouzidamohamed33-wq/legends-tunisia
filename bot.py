@@ -172,7 +172,7 @@ VOICE_LEVEL_SKIP_CHANNEL_IDS = frozenset({
 })
 BOT_CHAT_CHANNEL_ID = int(os.getenv("BOT_CHAT_CHANNEL_ID", "1518023858765168771"))
 BOT_CHAT_MESSAGE = os.getenv("BOT_CHAT_MESSAGE", "")
-BOT_BUILD_ID = "2026-12-22-global-block-guard"
+BOT_BUILD_ID = "2026-12-22-no-restart-loop"
 
 LEVEL_LOG_CHANNEL_ID = 1517921554510385242
 LEVEL_MINUTES_BASE = 5           # levels 1..LEVEL_EASY_CAP: level N costs 5*N min
@@ -7826,12 +7826,14 @@ def _handle_login_rate_limit(exc: discord.HTTPException) -> None:
         wait = max(wait, announced + 15)
 
     if attempt >= max_attempts:
-        raise SystemExit(
-            "Discord login still rate-limited (429) after "
-            f"{max_attempts} attempts. Stop every other instance using this token "
-            "(local PC, second Render service, bot_all_in_one.py), wait 30 minutes, "
-            "then redeploy once."
+        # Exiting here made Render restart the bot at once: a fresh login every few
+        # seconds, which only extends the block. Keep waiting instead (health stays up).
+        print(
+            f"Discord login still rate-limited after {attempt} attempts. Make sure no "
+            "other instance uses this token (local PC, second Render service). "
+            "Still waiting, not exiting."
         )
+        wait = max(wait, 1800)
 
     print(
         f"Discord login rate-limited (429"
@@ -7841,6 +7843,17 @@ def _handle_login_rate_limit(exc: discord.HTTPException) -> None:
     )
     time.sleep(wait)
     os.environ["DISCORD_LOGIN_ATTEMPT"] = str(attempt + 1)
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
+def _wait_then_restart(reason: str, wait_seconds: float) -> None:
+    """Keep the process (and its health check) alive and retry later instead of exiting.
+
+    An exit makes Render restart the bot within seconds, so a permanent error (intents
+    off, bad token) turned into a login every few seconds and got the bot's IP blocked.
+    """
+    print(f"{reason} Retrying in {wait_seconds:.0f}s (not exiting, to avoid a restart loop).")
+    time.sleep(wait_seconds)
     os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
@@ -7865,11 +7878,19 @@ if __name__ == "__main__":
     # bot.run() must be called only once per process — on 429 we sleep then execv for a fresh Client.
     try:
         bot.run(TOKEN)
+    except discord.PrivilegedIntentsRequired:
+        _wait_then_restart(
+            "Discord refused the bot: Privileged Gateway Intents are OFF for this token. "
+            "Developer Portal -> your app -> Bot -> turn ON 'Server Members Intent' and "
+            "'Message Content Intent' -> Save.",
+            900,
+        )
     except discord.LoginFailure:
-        raise SystemExit(
-            "Login failed: DISCORD_TOKEN is invalid or revoked. "
-            "Reset the token in Discord Developer Portal, update Render, then redeploy."
-        ) from None
+        _wait_then_restart(
+            "Login failed: DISCORD_TOKEN is invalid or revoked. Reset the token in the "
+            "Discord Developer Portal and update DISCORD_TOKEN on Render (that redeploys).",
+            1800,
+        )
     except discord.HTTPException as exc:
         if exc.status == 429:
             _handle_login_rate_limit(exc)
