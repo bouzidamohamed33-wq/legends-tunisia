@@ -172,7 +172,7 @@ VOICE_LEVEL_SKIP_CHANNEL_IDS = frozenset({
 })
 BOT_CHAT_CHANNEL_ID = int(os.getenv("BOT_CHAT_CHANNEL_ID", "1518023858765168771"))
 BOT_CHAT_MESSAGE = os.getenv("BOT_CHAT_MESSAGE", "")
-BOT_BUILD_ID = "2026-12-22-no-restart-loop"
+BOT_BUILD_ID = "2026-12-23-no-crash-loop"
 
 LEVEL_LOG_CHANNEL_ID = 1517921554510385242
 LEVEL_MINUTES_BASE = 5           # levels 1..LEVEL_EASY_CAP: level N costs 5*N min
@@ -7894,4 +7894,8 @@ if __name__ == "__main__":
     except discord.HTTPException as exc:
         if exc.status == 429:
             _handle_login_rate_limit(exc)
-        raise
+        _wait_then_restart(f"Discord login failed ({exc.status}): {exc}.", 600)
+    except Exception as exc:
+        # e.g. aiohttp WSServerHandshakeError 403: Cloudflare refusing this host's IP at the
+        # gateway. Crashing made Render restart the bot 4 times in 2 minutes.
+        _wait_then_restart(f"Bot stopped with {type(exc).__name__}: {exc}.", 600)
