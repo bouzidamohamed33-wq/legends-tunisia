@@ -126,6 +126,8 @@ AUTO_BAN_REASON = "Automatic ban: Sending messages in this channel is prohibited
 
 TICKET_PANEL_CHANNEL_ID = 1534182107310719037
 TICKET_LOG_CHANNEL_ID = 1522527871887998987
+# Staff alerts (new ticket, Support / unverified join) go here as one message.
+STAFF_ALERT_CHANNEL_ID = int(os.getenv("STAFF_ALERT_CHANNEL_ID", str(TICKET_LOG_CHANNEL_ID)))
 TICKET_CATEGORY_ID = 1523436013337448638
 _env_ticket_cat = os.getenv("TICKET_CATEGORY_ID", "").strip()
 if _env_ticket_cat and _env_ticket_cat not in ("0", "none", "false"):
@@ -172,7 +174,7 @@ VOICE_LEVEL_SKIP_CHANNEL_IDS = frozenset({
 })
 BOT_CHAT_CHANNEL_ID = int(os.getenv("BOT_CHAT_CHANNEL_ID", "1518023858765168771"))
 BOT_CHAT_MESSAGE = os.getenv("BOT_CHAT_MESSAGE", "")
-BOT_BUILD_ID = "2026-12-23-no-crash-loop"
+BOT_BUILD_ID = "2026-12-23-quiet-panel"
 
 LEVEL_LOG_CHANNEL_ID = 1517921554510385242
 LEVEL_MINUTES_BASE = 5           # levels 1..LEVEL_EASY_CAP: level N costs 5*N min
@@ -1756,7 +1758,9 @@ def _panel_banner_info(channel, owner) -> dict:
         "channel": name,
         "channel_name": name,
         "privacy": "Locked" if cid in locked_rooms else "Public",
-        "members": f"{len(_room_humans(channel))} / {limit if limit else '∞'}",
+        # Max size only, not the live count: every join/leave re-rendered (~240 MB) and
+        # re-uploaded the GIF, a heavy Discord request each time.
+        "members": f"Max {limit}" if limit else "No limit",
         "created": created,
         "limit": str(limit) if limit else "None",
         "region": REGION_LABELS.get(region, str(region).replace("-", " ").title()),
@@ -1856,15 +1860,9 @@ def _build_panel_view(channel, owner, *, has_banner: bool = True) -> discord.ui.
         [button("clear", "Clear Chat", "🗑️", red), button("nsfw", "18+ Mode", "🔞", red)],
     ]
 
-    humans = len(_room_humans(channel))
-    created_ts = int(channel.created_at.timestamp())
-    owner_text = owner.mention if owner else "nobody"
     container = discord.ui.Container(accent_colour=PANEL_ACCENT)
     if has_banner:
         container.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{PANEL_BANNER_NAME}")))
-    container.add_item(discord.ui.TextDisplay(
-        f"Owner {owner_text} · created <t:{created_ts}:R> · {humans} in the room"
-    ))
     container.add_item(discord.ui.TextDisplay("### ⚡ Quick actions\n-# Fast • simple • effective"))
     for row in rows:
         container.add_item(discord.ui.ActionRow(*row))
@@ -2661,15 +2659,13 @@ async def _tv_on_join(member, channel) -> None:
             room_auto_locked.discard(cid)
             try:
                 await _set_room_locked(channel, locked=False)
-                _room_event(cid, "🔐", "Auto-Lock opened the room — the owner is back", refresh=False)
+                _room_event(cid, "🔐", "Auto-Lock opened the room — the owner is back")
             except discord.HTTPException:
                 pass
         if came_back:
-            _room_event(cid, "📥", f"{member.mention} (owner) came back")
-        else:
-            _schedule_panel_refresh(cid)
+            _room_event(cid, "📥", f"{member.mention} (owner) came back", refresh=False)
     else:
-        _room_event(cid, "📥", f"{member.mention} joined")
+        _room_event(cid, "📥", f"{member.mention} joined", refresh=False)
 
 
 async def _tv_on_leave(member, channel) -> None:
@@ -2690,10 +2686,10 @@ async def _tv_on_leave(member, channel) -> None:
         try:
             await _set_room_locked(channel, locked=True)
             room_auto_locked.add(cid)
-            _room_event(cid, "🔐", "Auto-Lock locked the room — the owner is away", refresh=False)
+            _room_event(cid, "🔐", "Auto-Lock locked the room — the owner is away")
         except discord.HTTPException:
             pass
-    _room_event(cid, "📤", f"{member.mention} left")
+    _room_event(cid, "📤", f"{member.mention} left", refresh=False)
 
 
 async def _tv_voice_update(member, before, after) -> None:
@@ -2743,38 +2739,23 @@ async def _notify_roles_members(guild, role_ids, embed, *, dedupe_key: str | Non
             for key in [k for k, t in _staff_alert_last_sent.items() if t < cutoff]:
                 _staff_alert_last_sent.pop(key, None)
 
-    # One alert fan-out at a time, so two alerts never DM the staff list in parallel.
+    # One message in the staff log channel that pings the staff roles, instead of a DM to
+    # every staff member: that was 2 requests per staff member (open DM + send) on each
+    # ticket / Support join, plus 403s for closed DMs, which Discord counts against the IP.
+    channel = guild.get_channel(STAFF_ALERT_CHANNEL_ID)
+    if channel is None:
+        print(f"Staff alert skipped: channel {STAFF_ALERT_CHANNEL_ID} not found.")
+        return
+    mentions = " ".join(f"<@&{rid}>" for rid in role_ids if guild.get_role(rid))
     async with _staff_alert_lock:
-        notified = set()
-        for role_id in role_ids:
-            role = guild.get_role(role_id)
-            if not role:
-                continue
-            for role_member in role.members:
-                if role_member.bot or role_member.id in notified:
-                    continue
-                notified.add(role_member.id)
-                if _staff_dm_closed_until.get(role_member.id, 0) > time.monotonic():
-                    continue
-                try:
-                    await _api_call_with_retry(
-                        lambda rm=role_member: rm.send(embed=embed),
-                        label=f"Staff alert DM to {role_member.id}",
-                        attempts=2,
-                    )
-                except discord.Forbidden:
-                    _staff_dm_closed_until[role_member.id] = (
-                        time.monotonic() + STAFF_DM_CLOSED_RETRY_SECONDS
-                    )
-                except discord.HTTPException as exc:
-                    print(f"Staff alert DM to {role_member.id} failed: {exc}")
-                    if exc.status == 429:
-                        # Still limited after the retry: stop this fan-out instead of
-                        # hammering Discord with more DMs that will also be refused.
-                        return
-                # Gap between DMs so a big staff list doesn't burst past
-                # Discord's global rate limit in one shot.
-                await asyncio.sleep(STAFF_ALERT_DM_GAP_SECONDS)
+        try:
+            await channel.send(
+                content=mentions or None,
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
+            )
+        except discord.HTTPException as exc:
+            print(f"Staff alert to #{channel} failed: {exc}")
 
 
 def _notify_staff_in_background(guild, embed, *, dedupe_key: str | None = None) -> None:
