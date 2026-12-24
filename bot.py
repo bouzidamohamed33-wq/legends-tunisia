@@ -174,7 +174,7 @@ VOICE_LEVEL_SKIP_CHANNEL_IDS = frozenset({
 })
 BOT_CHAT_CHANNEL_ID = int(os.getenv("BOT_CHAT_CHANNEL_ID", "1518023858765168771"))
 BOT_CHAT_MESSAGE = os.getenv("BOT_CHAT_MESSAGE", "")
-BOT_BUILD_ID = "2026-12-23-quiet-panel"
+BOT_BUILD_ID = "2026-12-24-classic-join-to-create"
 
 LEVEL_LOG_CHANNEL_ID = 1517921554510385242
 LEVEL_MINUTES_BASE = 5           # levels 1..LEVEL_EASY_CAP: level N costs 5*N min
@@ -1959,40 +1959,16 @@ async def _panel_refresh_loop(channel_id: int) -> None:
 
 
 def _schedule_panel_refresh(channel_id: int) -> None:
-    _panel_refresh_dirty.add(channel_id)
-    task = _panel_refresh_tasks.get(channel_id)
-    if task is not None and not task.done():
-        return  # the running loop picks the change up
-    _panel_refresh_tasks[channel_id] = asyncio.create_task(_panel_refresh_loop(channel_id))
+    """No-op: the classic panel is a fixed message, nothing to re-render or edit."""
+    return
 
 
 async def _send_room_control_panel(channel, owner, embed=None, *, kind="lounge"):
-    """Post the Voice Command Center panel in the voice channel text chat (replaces the old one)."""
-    old_id = room_panel_messages.pop(channel.id, None)
-    if old_id:
-        try:
-            await channel.get_partial_message(old_id).delete()
-        except discord.HTTPException:
-            pass
-    if not room_activity.get(channel.id):
-        _room_event(channel.id, "🆕", f"{owner.mention} created the room", refresh=False)
+    """Post the classic join-to-create panel (embed + buttons) in the room's text chat.
 
-    try:
-        info = _panel_banner_info(channel, owner)
-        banner = await _render_panel_banner(owner, info)
-        view = _build_panel_view(channel, owner, has_banner=banner is not None)
-        kwargs = {"view": view, "allowed_mentions": discord.AllowedMentions(users=[owner], roles=False, everyone=False)}
-        if banner:
-            kwargs["file"] = banner
-        message = await channel.send(**kwargs)
-        room_panel_messages[channel.id] = message.id
-        if banner:
-            _panel_banner_keys[channel.id] = _banner_key(info, owner)
-        return
-    except discord.Forbidden:
-        pass  # the old panel below reports the missing permission
-    except Exception as exc:
-        print(f"Voice Command Center panel failed in {channel.name}: {exc} — sending the classic panel")
+    Same panel as the original join-to-create script: one message when the room is made
+    (or changes owner), never edited on joins/leaves, no animated banner to render.
+    """
     await _send_legacy_room_panel(channel, owner, embed, kind=kind)
 
 
@@ -7705,11 +7681,6 @@ async def on_voice_state_update(member, before, after):
         and len(before.channel.members) > 0
     ):
         _schedule_owner_transfer(before.channel, member.id)
-
-    try:
-        await _tv_voice_update(member, before, after)
-    except Exception as exc:
-        print(f"Voice panel join/leave handling failed for {member}: {exc}")
 
     if (
         before.channel
